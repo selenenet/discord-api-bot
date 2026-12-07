@@ -196,6 +196,15 @@ test('preview imports only reviewed terms and stale/someone else’s confirmatio
       },
     };
   }
+  values.report = '<#123456789012345678>';
+  values.import = 'old， ';
+  const invalid = i('mlcfg:r:0', true);
+  invalid.guild.channels.fetch = async id => {
+    assert.equal(id,'123456789012345678');
+    throw Error('Unknown Channel');
+  };
+  await panel.handle(invalid);
+  assert.match(invalid.reply,/报告频道必须/);
   const preview = i('mlcfg:r:0', true);
   await panel.handle(preview);
   const id = preview.reply.components[0].toJSON().components[0].custom_id;
@@ -207,6 +216,7 @@ test('preview imports only reviewed terms and stale/someone else’s confirmatio
   const changed = i(id, false);
   await panel.handle(changed);
   assert.match(changed.reply, /变化/);
+  values.import = '全部';
   const fresh = i('mlcfg:r:0', true);
   await panel.handle(fresh);
   const ok = i(fresh.reply.components[0].toJSON().components[0].custom_id, false);
@@ -262,7 +272,7 @@ test('real removal path preserves shared roles and a newly appointed term after 
     id: 'a',
     user: { bot: false },
     roles: {
-      highest: { position: 2 },
+      highest: { position: 20 },
       cache: roleIds,
       remove: async (id) => {
         assert.equal(typeof id, 'string');
@@ -326,7 +336,54 @@ test('ambiguous DM delivery stays actionable across restart without duplicating 
     const click = h.button(out[0].components[0].toJSON().components[0].custom_id, 'a');
     await h.service.handle(click);
     assert.match(click.response, /已记录/);
+    assert.equal(t.lifecycle.lastInquiryResult, 'stayed');
   } finally {
     h.service.stop();
   }
+});
+
+test('closed DMs leave a visible delivery outcome and wait until the next scheduled inquiry', async () => {
+  const h = setup({stage:'inquiry'}), term = h.member('a', 5);
+  h.deps.client.users.fetch = async () => ({send: async () => { throw Object.assign(Error(), {code:50007}); }});
+  h.service.start();
+  try {
+    await h.service.tick();
+    await h.service.tick();
+    assert.equal(term.lifecycle.lastInquiryResult, 'blocked');
+    assert.equal(h.reports.length, 1);
+    assert.equal(term.lifecycle.round, undefined);
+  } finally { h.service.stop(); }
+});
+
+test('drain waits for serialized guild operations including their persistence', async () => {
+  const run = guildQueue();
+  let release, saved = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  run('guild', () => gate);
+  run('guild', async () => { saved = true; });
+  const drained = run.drain();
+  assert.equal(saved, false);
+  release();
+  await drained;
+  assert.equal(saved, true);
+});
+
+test('observed role removal while manual resignation is in flight cannot mark the completed term for attention', async () => {
+  const fs = require('node:fs'), vm = require('node:vm');
+  const source = fs.readFileSync(require.resolve('../src/bot'), 'utf8');
+  const begin = source.indexOf("client.on('guildMemberUpdate'");
+  const end = source.indexOf("client.on('guildMemberRemove'", begin);
+  let onUpdate, queued;
+  const term = {userId:'m', lifecycle:{}};
+  const observed = new WeakSet();
+  const h = {client:{on:(_,fn)=>{onUpdate=fn;}},isManagedGuild:()=>true,storageReady:false,
+    guildData:{settings:{g:{}}},managementTracks:()=>[['middle','r',{roleId:'r',terms:[term]}]],
+    observedMiddleRemovals:observed,runGuildManagement:(_,fn)=>{queued=fn;return Promise.resolve();},scheduleManagementMemberSync(){}};
+  vm.runInNewContext(source.slice(begin,end),h);
+  onUpdate({roles:{cache:new Set(['r'])}},{id:'m',guild:{id:'g'},roles:{cache:new Set()}});
+  assert.ok(observed.has(term));
+  assert.equal(term.lifecycle.attention,undefined);
+  term.endedAt=1;
+  await queued();
+  assert.equal(term.endedAt,1);
 });

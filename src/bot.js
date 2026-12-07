@@ -34,6 +34,7 @@ const {
 const { createLifecycle, retireMiddleTerm, enabled: lifecycleEnabled, enroll: enrollMiddleTerm, guildQueue } = require('./middle-lifecycle');
 const { createLifecyclePanel } = require('./middle-lifecycle-panel');
 const runGuildManagement = guildQueue();
+const observedMiddleRemovals = new WeakSet();
 const { createMiddleApplications, configurationCommand: middleApplicationCommand } = require('./middle-applications');
 const { createNicknamePanel, nicknameCommand } = require('./nickname-panel');
 const { createPurgePanel, purgeCommand } = require('./purge-panel');
@@ -94,8 +95,9 @@ const STORAGE_MARKER = 'discord-api-bot-state-v1';
 const STORAGE_FILE_NAME = 'discord-api-bot-state.json';
 const storageChannelId = process.env.DISCORD_STORAGE_CHANNEL_ID || '';
 const speechArchiveChannelId = process.env.DISCORD_SPEECH_ARCHIVE_CHANNEL_ID || '';
-const pollArchiveChannelId = process.env.DISCORD_POLL_ARCHIVE_CHANNEL_ID || '1555055810818605107';
-const pollArchiveGuildId = process.env.DISCORD_POLL_ARCHIVE_GUILD_ID || '1554018151094689853';
+const { resolvePollArchive, syncGuildCommands } = require('./guild-registration');
+const pollArchive = resolvePollArchive(process.env, commandGuildIds());
+const { channelId: pollArchiveChannelId, guildId: pollArchiveGuildId } = pollArchive;
 const keepGuildCommands = process.env.DISCORD_PRESERVE_GUILD_COMMANDS === '1';
 const restrictGuilds = process.env.DISCORD_RESTRICT_GUILDS === '1';
 const middlePanelAlias = process.env.DISCORD_MIDDLE_PANEL_ALIAS || '';
@@ -325,8 +327,7 @@ const commands = [
   nicknameCommand,
   purgeCommand,
   ...scheduledPunishmentCommands,
-  pollCommand,
-  pollPanelCommand,
+  ...(pollArchiveChannelId ? [pollCommand, pollPanelCommand] : []),
   new SlashCommandBuilder()
     .setName('中层管理名单').setDescription('查看当前中层管理成员和任职时间')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
@@ -370,7 +371,8 @@ async function registerCommands() {
       if (new Set(guildBody.map(c => (c.type || 1) + ':' + c.name)).size !== guildBody.length) throw new Error('重复的应用指令名称。');
       const route = Routes.applicationGuildCommands(process.env.DISCORD_CLIENT_ID, guildId);
       if (keepGuildCommands) {
-        for (const command of guildBody) await rest.post(route, { body: command });
+        const changed = await syncGuildCommands(rest, route, guildBody);
+        console.log('服务器 ' + guildId + ' 本次写入 ' + changed + ' 条命令。');
       } else await rest.put(route, { body: guildBody });
       console.log('服务器 ' + guildId + ' 已注册 ' + guildBody.length + ' 个指令' + (DISCORD_RPG_ENABLED&&rpgGuildIds().includes(guildId) ? '（含跑团）' : '') + '。');
     }
@@ -1066,7 +1068,7 @@ async function processSchedules() {
 }
 
 async function processSchedulesUnlocked() {
-  await processWarnings({state:()=>guildData,fetchUser:id=>client.users.fetch(id),fetchGuild:id=>client.guilds.fetch(id),save:saveGuildData,onError:logFailure});
+  await processWarnings({isManagedGuild,state:()=>guildData,fetchUser:id=>client.users.fetch(id),fetchGuild:id=>client.guilds.fetch(id),save:saveGuildData,onError:logFailure});
 }
 
 function punishmentPanelEmbed(guildId) {
@@ -1815,6 +1817,7 @@ function schedulePersistedManagementDeleteConfirmations() {
   const retired = [];
   let changed = false;
   for (const proposal of guildData.moderationProposals || []) {
+    if (!isManagedGuild(proposal.guildId)) continue;
     if (proposal.kind !== 'management-delete' || proposal.status !== 'awaiting_management_confirmation') continue;
     const yesVoterIds = new Set((proposal.managementVotes || []).filter((vote) => vote.choice === 'yes').map((vote) => vote.userId));
     const pending = proposal.pendingManagementConfirmation;
@@ -2572,7 +2575,7 @@ async function executeManagementAction(guild, { action, memberIds, moderator, re
 let renewingTimeouts=false;
 async function reconcileLongTimeouts() {
   if(renewingTimeouts)return;renewingTimeouts=true;
-  try {await renewLongTimeouts({jobs:()=>longTimeouts,remove:job=>{longTimeouts=longTimeouts.filter(j=>j!==job);},
+  try {await renewLongTimeouts({isManagedGuild,jobs:()=>longTimeouts,remove:job=>{longTimeouts=longTimeouts.filter(j=>j!==job);},
     fetchMember:async job=>{const guild=await client.guilds.fetch(job.guildId);return guild.members.fetch({user:job.userId,force:true,cache:false});},
     renew:(member,ms,job)=>member.timeout(ms,job.reason||'Scheduled long timeout refresh'),save:saveTimeouts,
     onError:error=>logFailure('Could not refresh a long timeout.',error),refreshWindow:TIMEOUT_REFRESH,day:DAY});
@@ -3495,7 +3498,7 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.GuildModeration],
   partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User],
 });
-const middleLifecycle = createLifecycle({client, managedGuilds, settingsFor, save:saveGuildData, run:runGuildManagement, retire:retireMiddleTerm.bind(null,{saveGuildData,announceManagementChange,companionRoleIdsForMember,formatTenure,logFailure}), logFailure});
+const middleLifecycle = createLifecycle({client, managedGuilds, settingsFor, save:saveGuildData, run:runGuildManagement, retire:retireMiddleTerm.bind(null,{wasRemoved: term => observedMiddleRemovals.has(term),saveGuildData,announceManagementChange,companionRoleIdsForMember,formatTenure,logFailure}), logFailure});
 const middleLifecyclePanel = createLifecyclePanel({settingsFor, permitted:isConfiguredSeniorManagementMember, save:saveGuildData, run:runGuildManagement, wake:middleLifecycle.wake});
 const middleApplications = createMiddleApplications({
   managedGuilds,
@@ -3765,7 +3768,7 @@ client.once('clientReady', async () => {
   nicknamePanel.start();
   await purgePanel.start().catch((error) => logFailure('冲水任务恢复状态保存失败；未自动执行删除。', error));
   await scheduledPunishments.start().catch((error) => logFailure('预约处罚恢复失败，未启动自动执行。', error));
-  await polls.start().catch((error) => logFailure('投票恢复失败，未启用投票操作。', error));
+  if (pollArchiveChannelId) await polls.start().catch((error) => logFailure('投票恢复失败，未启用投票操作。', error));
   await rpg.start().catch((error) => logFailure('跑团恢复失败，未启用跑团操作。', error));
   await reconcileLongTimeouts();
   for (const guild of managedGuilds()) {
@@ -3803,10 +3806,10 @@ client.on('guildMemberUpdate', (oldMember, newMember) => {
     const companionChanged = (track.companionRoleIds || []).some((companionRoleId) =>
       oldMember.roles.cache.has(companionRoleId) !== newMember.roles.cache.has(companionRoleId));
     if (tier === 'middle' && mainRoleChanged && !newMember.roles.cache.has(track.roleId)) {
-      // Preserve an observed removal even when the 30-second roster debounce sees a later reappointment.
+      // Capture the exact term before delayed reconciliation can observe a new appointment.
       const oldTerm = track.terms.find(term => term.userId === newMember.id && !term.endedAt);
+      if (oldTerm?.lifecycle) observedMiddleRemovals.add(oldTerm);
       if (oldTerm?.lifecycle && !oldTerm.lifecycle.pendingRemoval) {
-        oldTerm.lifecycle.attention = '观察到岗位已移除，本届周期已结束';
         runGuildManagement(newMember.guild.id, async () => {
           if (!oldTerm.endedAt) {
             oldTerm.endedAt = Date.now();
@@ -4219,7 +4222,9 @@ async function handleEmergencyChannelInteraction(interaction) {
 client.on('interactionCreate', async (interaction) => {
   const lifecycleDirectMessage = !interaction.guildId && interaction.customId?.startsWith('mrenew:')
     && isManagedGuild(interaction.customId.split(':')[1]);
-  if (!isManagedGuild(interaction.guildId) && !lifecycleDirectMessage) return;
+  const archiveButton = interaction.guildId === pollArchiveGuildId && interaction.channelId === pollArchiveChannelId
+    && interaction.isButton() && interaction.customId.startsWith('poll-record:');
+  if (!isManagedGuild(interaction.guildId) && !lifecycleDirectMessage && !archiveButton) return;
   if (!storageReady) {
     if (interaction.isRepliable() && !interaction.replied && !interaction.deferred) {
       await interaction.reply({ content: '机器人正在连接私密存储，请稍后重试。', flags: MessageFlags.Ephemeral }).catch(() => {});
@@ -6059,8 +6064,8 @@ async function main() {
   if ((keepGuildCommands || restrictGuilds || middlePanelAlias) && !commandGuildIds().length) {
     throw new Error('此部署模式必须配置 DISCORD_GUILD_IDS。');
   }
-  if (restrictGuilds && (!isManagedGuild(pollArchiveGuildId) || punishmentGuildIds().some(id => !isManagedGuild(id)))) {
-    throw new Error('投票留档和处罚同步必须位于已配置的服务器。');
+  if (restrictGuilds && punishmentGuildIds().some(id => !isManagedGuild(id))) {
+    throw new Error('处罚同步必须位于已配置的服务器。');
   }
   if (!storageChannelId) throw new Error('请先在 .env 配置 DISCORD_STORAGE_CHANNEL_ID（私密存储频道 ID）。');
   if(rpgDatabase)await rpgDatabase.acquireLease(process.env.DISCORD_CLIENT_ID);
@@ -6078,7 +6083,28 @@ main().catch((error) => {
   logFailure('Bot startup failed.', error);
   process.exit(1);
 });
-let shuttingDown=false;
-async function shutdown(){if(shuttingDown)return;shuttingDown=true;middleLifecycle.stop();storageReady=false;clearInterval(gatewayMetricsTimer);scheduledPunishments.stop();rpg.stop();
-  try{await Promise.race([Promise.all([rpg.drain(),scheduledPunishments.drain()]),new Promise((_,reject)=>setTimeout(()=>reject(Error('关闭等待超时，未完成公示将由存档恢复。')),25000))]);if(rpgDatabase)await rpgDatabase.close();}catch(e){logFailure('Bot关闭等待未完成。',e);}finally{client.destroy();process.exit(0);}}
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  storageReady = false;
+  middleLifecycle.stop();
+  scheduledPunishments.stop();
+  rpg.stop();
+  clearInterval(gatewayMetricsTimer);
+  let deadline;
+  try {
+    await Promise.race([
+      Promise.all([rpg.drain(), scheduledPunishments.drain(), runGuildManagement.drain()]),
+      new Promise((_, reject) => { deadline = setTimeout(() => reject(Error('关闭等待超时，将在重启后核对待办。')), 25000); }),
+    ]);
+    if (rpgDatabase) await rpgDatabase.close();
+  } catch (error) {
+    logFailure('关闭前排空未完成。', error);
+  } finally {
+    clearTimeout(deadline);
+    client.destroy();
+    process.exit(0);
+  }
+}
 process.once('SIGTERM',shutdown);process.once('SIGINT',shutdown);

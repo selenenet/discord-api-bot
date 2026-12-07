@@ -70,9 +70,9 @@ function createLifecyclePanel({ settingsFor, permitted, save, run, wake }) {
             capacity = Number(read('capacity'));
           if ((stage === 'enforce' && !forceDays) || (stage === 'inquiry' && !inquiryDays))
             throw Error('所选模式的周期须大于 0 天。');
-          const reportChannelId = read('report') || group.channelId;
+          const reportChannelId = read('report').replace(/^<#(\d+)>$/, '$1') || group.channelId;
           if (stage !== 'off') {
-            const ch = await i.guild.channels.fetch(reportChannelId);
+            const ch = await i.guild.channels.fetch(reportChannelId).catch(() => null);
             const perm = ch?.permissionsFor(i.guild.members.me);
             const send = ch?.isThread()
               ? PermissionFlagsBits.SendMessagesInThreads
@@ -86,9 +86,9 @@ function createLifecyclePanel({ settingsFor, permitted, save, run, wake }) {
           let selected = [];
           if (selection === '全部') selected = eligible;
           else if (selection !== '无') {
-            const ids = new Set(selection.split(/[\s,，]+/));
+            const ids = new Set(selection.split(/[\s,，]+/).filter(Boolean));
             selected = eligible.filter((t) => ids.has(t.userId));
-            if (selected.length !== ids.size) throw Error('名单含未知成员或已纳入的任期。');
+            if (!ids.size || selected.length !== ids.size) throw Error('名单含未知成员或已纳入的任期。');
           }
           if (history && selected.some((t) => !t.startedAt))
             throw Error('部分成员缺少任命时间，请采用纳入日计时。');
@@ -136,6 +136,7 @@ function createLifecyclePanel({ settingsFor, permitted, save, run, wake }) {
                 inquiryDays ? date(d.ask) : '—',
                 stage === 'enforce' ? date(d.end) : '—',
                 state?.attention ||
+                  ({ blocked: '私信未送达', stayed: '本人已确认留任' }[state?.lastInquiryResult]) ||
                   (!state && (group.appointmentIntents?.[t.userId] || ambiguous.has(t.userId))
                     ? '发放结果待人工核对'
                     : '') ||

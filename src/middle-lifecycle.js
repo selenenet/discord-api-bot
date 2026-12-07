@@ -40,7 +40,7 @@ function deadlines(group, term) {
 // All Discord writes for membership and all lifecycle decisions in a guild share one ordered queue.
 function guildQueue() {
   const queues = new Map();
-  return function run(id, fn) {
+  function run(id, fn) {
     const result = (queues.get(id) || Promise.resolve()).then(fn);
     const tail = result.catch(() => {});
     queues.set(id, tail);
@@ -48,10 +48,14 @@ function guildQueue() {
       if (queues.get(id) === tail) queues.delete(id);
     });
     return result;
+  }
+  run.drain = async () => {
+    while (queues.size) await Promise.all(queues.values());
   };
+  return run;
 }
 async function retireMiddleTerm(
-  { saveGuildData, announceManagementChange, companionRoleIdsForMember, formatTenure, logFailure },
+  { saveGuildData, announceManagementChange, companionRoleIdsForMember, formatTenure, logFailure, wasRemoved = () => false },
   guild,
   group,
   term,
@@ -63,7 +67,6 @@ async function retireMiddleTerm(
   if (
     member.user.bot ||
     member.id === guild.ownerId ||
-    member.roles.highest.position >= bot.roles.highest.position ||
     !bot.permissions.has(PermissionFlagsBits.ManageRoles) ||
     !member.roles.cache.has(group.roleId)
   )
@@ -77,7 +80,7 @@ async function retireMiddleTerm(
     if (!role || role.managed || id === guild.id || role.position >= bot.roles.highest.position)
       throw Error('岗位或配套身份组不可管理。');
   }
-  if (term.endedAt || term.lifecycle?.attention || !enabled(group)) throw Error('任期或策略已发生变化。');
+  if (term.endedAt || term.lifecycle?.attention || wasRemoved(term) || !enabled(group)) throw Error('任期或策略已发生变化。');
   for (const id of ids) await member.roles.remove(id, reason);
   term.endedAt = Date.now();
   term.resignedBy = reason === '成员确认退出' ? member.id : bot.id;
@@ -162,6 +165,7 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
     }
     const id = token();
     const key = ['mrenew', guild.id, group.roleId, term.termId, id].join(':');
+    delete t.lastInquiryResult;
     t.round = { id, version: p.version, status: 'sending' };
     t.lastInquiry = now();
     await save();
@@ -181,6 +185,7 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
       });
     } catch (e) {
       if (Number(e.code) === 50007) {
+        t.lastInquiryResult = 'blocked';
         delete t.round;
         await save();
         await report(guild, group, '成员 <@' + term.userId + '> 无法接收私信，请人工联系。');
@@ -211,6 +216,7 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
             .filter((term) => term.lifecycle)
             .sort((a, b) => a.lifecycle.startedAt - b.lifecycle.startedAt);
           for (const term of ordered) {
+            if (!running) return;
             await run(guild.id, async () => {
               if (
                 !running ||
@@ -271,11 +277,13 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
         }
         if (action === 'stay') {
           const previous = { ...t };
+          t.lastInquiryResult = 'stayed';
           t.lastInquiry = now();
           delete t.round;
           try {
             await save();
           } catch (e) {
+            delete t.lastInquiryResult;
             Object.assign(t, previous);
             throw e;
           }
