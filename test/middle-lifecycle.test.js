@@ -390,3 +390,128 @@ test('observed role removal while manual resignation is in flight cannot mark th
   await queued();
   assert.equal(term.endedAt,1);
 });
+
+test('uncached raw role removal closes the prior lifecycle term before delayed sync sees a reappointment', async () => {
+  const fs = require('node:fs'), vm = require('node:vm');
+  const source = fs.readFileSync(require.resolve('../src/bot'), 'utf8');
+  const begin = source.indexOf("client.on('guildMemberUpdate'");
+  const end = source.indexOf('async function handleManagementSpeechVerification', begin);
+  const handlers = new Map();
+  const h = setup();
+  const oldTerm = h.member('m', 12);
+  let saves = 0, announcements = 0, syncedHasRole = null;
+  const cachedMembers = new Map();
+  const guild = { id: 'g', members: { cache: cachedMembers } };
+  const observed = new WeakSet();
+  const sandbox = {
+    client: { user: { id: 'bot' }, guilds: { cache: new Map([['g', guild]]) }, on: (ev, fn) => handlers.set(ev, fn) },
+    isManagedGuild: () => true,
+    storageReady: true,
+    middleApplications: { onMember() {}, onRaw() {} },
+    nicknamePanel: { onMember() {}, onRaw() {} },
+    guildData: { settings: { g: h.settings } },
+    managementTrack: () => ({ roleId: null }),
+    managementTracks: () => [['middle', 'r', h.group]],
+    observedMiddleRemovals: observed,
+    runGuildManagement: h.deps.run,
+    saveGuildData: async () => { saves++; },
+    announceManagementChange: async () => { announcements++; return true; },
+    formatTenure: String,
+    logFailure: (label, err) => { throw err || Error(label); },
+    scheduleManagementMemberSync: (_m, hasRole) => { syncedHasRole = hasRole; },
+  };
+  vm.runInNewContext(source.slice(begin, end), sandbox);
+
+  // 1. Uncached member loses role 'r' and immediately regains it before the 1.2s debounced fetch executes.
+  handlers.get('raw')({ t: 'GUILD_MEMBER_UPDATE', d: { guild_id: 'g', user: { id: 'm' }, roles: [] } });
+  assert.ok(observed.has(oldTerm));
+  assert.equal(syncedHasRole, false);
+  cachedMembers.set('m', { id: 'm', guild, roles: { cache: new Set() } });
+  const freshTerm = h.member('m', 0);
+  handlers.get('raw')({ t: 'GUILD_MEMBER_UPDATE', d: { guild_id: 'g', user: { id: 'm' }, roles: ['r'] } });
+  assert.equal(syncedHasRole, true);
+  await h.deps.run.drain();
+  assert.ok(oldTerm.endedAt);
+  assert.equal(freshTerm.endedAt, undefined);
+  assert.equal(saves, 1);
+  assert.equal(announcements, 1);
+
+  // Expired oldTerm cannot retire the newly reappointed member.
+  h.service.start();
+  try {
+    await h.service.tick();
+    assert.deepEqual(h.retired, []);
+    assert.equal(freshTerm.endedAt, undefined);
+  } finally {
+    h.service.stop();
+  }
+
+  // 2. A stale update for a cached member who has not yet received the granted role in cache must not kill a new term.
+  cachedMembers.set('m', { id: 'm', guild, roles: { cache: new Set() } });
+  handlers.get('raw')({ t: 'GUILD_MEMBER_UPDATE', d: { guild_id: 'g', user: { id: 'm' }, roles: [] } });
+  await h.deps.run.drain();
+  assert.equal(observed.has(freshTerm), false);
+  assert.equal(freshTerm.endedAt, undefined);
+
+  // 3. Cached removal firing raw followed by guildMemberUpdate queues retirement persistence only once.
+  cachedMembers.set('m', { id: 'm', guild, roles: { cache: new Set(['r']) } });
+  handlers.get('raw')({ t: 'GUILD_MEMBER_UPDATE', d: { guild_id: 'g', user: { id: 'm' }, roles: [] } });
+  handlers.get('guildMemberUpdate')(
+    { roles: { cache: new Set(['r']) } },
+    { id: 'm', guild, roles: { cache: new Set() } },
+  );
+  await h.deps.run.drain();
+  assert.ok(observed.has(freshTerm));
+  assert.ok(freshTerm.endedAt);
+  assert.equal(saves, 2);
+  assert.equal(announcements, 2);
+});
+
+test('initial persistence failure rolls back inquiry and removal intents so the next tick retries cleanly', async () => {
+  // 1. Inquiry path: failed pre-send save rolls back round/lastInquiry and sends DM on retry.
+  const inq = setup({ stage: 'inquiry' });
+  const askTerm = inq.member('ask-user', 4);
+  let failSave = true;
+  inq.deps.save = async () => {
+    if (failSave) throw Error('storage unavailable');
+  };
+  const inquiryService = createLifecycle(inq.deps);
+  inquiryService.start();
+  try {
+    await inquiryService.tick();
+    assert.equal(inq.sent.length, 0);
+    assert.equal(askTerm.lifecycle.round, undefined);
+    assert.equal(askTerm.lifecycle.lastInquiry, undefined);
+
+    failSave = false;
+    await inquiryService.tick();
+    assert.equal(inq.sent.length, 1);
+    assert.equal(askTerm.lifecycle.round?.status, 'sent');
+  } finally {
+    inquiryService.stop();
+  }
+
+  // 2. Expiry removal path: failed pre-retire save rolls back pendingRemoval and retires on retry without marking attention.
+  const rem = setup({ stage: 'enforce' });
+  const dueTerm = rem.member('due-user', 12);
+  let failRemovalSave = true;
+  rem.deps.save = async () => {
+    if (failRemovalSave) throw Error('storage unavailable');
+  };
+  const removalService = createLifecycle(rem.deps);
+  removalService.start();
+  try {
+    await removalService.tick();
+    assert.deepEqual(rem.retired, []);
+    assert.equal(dueTerm.lifecycle.pendingRemoval, undefined);
+    assert.equal(dueTerm.lifecycle.attention, undefined);
+
+    failRemovalSave = false;
+    await removalService.tick();
+    assert.deepEqual(rem.retired, [dueTerm.termId]);
+    assert.equal(dueTerm.lifecycle.attention, undefined);
+    assert.ok(dueTerm.endedAt);
+  } finally {
+    removalService.stop();
+  }
+});

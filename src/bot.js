@@ -3803,8 +3803,9 @@ client.on('guildMemberUpdate', (oldMember, newMember) => {
     if (tier === 'middle' && mainRoleChanged && !newMember.roles.cache.has(track.roleId)) {
       // Capture the exact term before delayed reconciliation can observe a new appointment.
       const oldTerm = track.terms.find(term => term.userId === newMember.id && !term.endedAt);
+      const alreadyObserved = Boolean(oldTerm && observedMiddleRemovals.has(oldTerm));
       if (oldTerm?.lifecycle) observedMiddleRemovals.add(oldTerm);
-      if (oldTerm?.lifecycle && !oldTerm.lifecycle.pendingRemoval) {
+      if (oldTerm?.lifecycle && !alreadyObserved && !oldTerm.lifecycle.pendingRemoval) {
         runGuildManagement(newMember.guild.id, async () => {
           if (!oldTerm.endedAt) {
             oldTerm.endedAt = Date.now();
@@ -3844,7 +3845,29 @@ client.on('raw', (packet) => {
   const guild=client.guilds.cache.get(packet.d?.guild_id),id=packet.d?.user?.id;
   const setting=guildData.settings[guild?.id];if(!guild||!id||!setting)return;
   const roles=new Set(packet.d.roles||[]);
-  for(const [tier,roleId,track]of managementTracks(setting))if(track.roleId&&(roles.has(track.roleId)||track.terms.some(t=>t.userId===id&&!t.endedAt)||(track.companionRoleIds||[]).some(r=>roles.has(r))))scheduleManagementMemberSync({guild,id},roles.has(track.roleId),tier,roleId);
+  const cached=guild.members?.cache?.get?.(id);
+  const roleListKnown=packet.t==='GUILD_MEMBER_REMOVE'||Array.isArray(packet.d.roles);
+  for(const [tier,roleId,track]of managementTracks(setting)){
+    if(!track.roleId)continue;
+    if(tier==='middle'&&roleListKnown&&!roles.has(track.roleId)&&(packet.t==='GUILD_MEMBER_REMOVE'||!cached||cached.roles.cache.has(track.roleId))){
+      // Uncached members emit guildMemberAvailable instead of guildMemberUpdate; capture the retired term immediately.
+      const oldTerm=track.terms.find(term=>term.userId===id&&!term.endedAt);
+      const alreadyObserved=Boolean(oldTerm&&observedMiddleRemovals.has(oldTerm));
+      if(oldTerm?.lifecycle)observedMiddleRemovals.add(oldTerm);
+      if(oldTerm?.lifecycle&&!alreadyObserved&&!oldTerm.lifecycle.pendingRemoval){
+        runGuildManagement(guild.id,async()=>{
+          if(!oldTerm.endedAt){
+            oldTerm.endedAt=Date.now();
+            oldTerm.resignationReason='检测到中层岗位已移除';
+            await saveGuildData();
+            await announceManagementChange(guild,{action:'卸任',records:[{member:{id},tenure:formatTenure(oldTerm.endedAt-oldTerm.startedAt)}],
+              moderator:client.user,endedAt:oldTerm.endedAt,tier,roleId:track.roleId,unknownOperator:true});
+          }
+        }).catch(e=>logFailure('中层移除记录保存失败',e));
+      }
+    }
+    if(roles.has(track.roleId)||track.terms.some(t=>t.userId===id&&!t.endedAt)||(track.companionRoleIds||[]).some(r=>roles.has(r)))scheduleManagementMemberSync({guild,id},roles.has(track.roleId),tier,roleId);
+  }
 });
 
 async function handleManagementSpeechVerification(interaction) {

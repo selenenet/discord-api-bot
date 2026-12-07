@@ -122,10 +122,23 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
     if (busy) dirty = true;
     else timer.at(now() + 100);
   }
+  async function persist(target, mutate) {
+    const previous = { ...target };
+    mutate();
+    try {
+      await save();
+    } catch (e) {
+      for (const key of Object.keys(target)) delete target[key];
+      Object.assign(target, previous);
+      throw e;
+    }
+  }
   async function finish(guild, group, term, reason) {
     const t = term.lifecycle;
-    t.pendingRemoval = { reason, at: now() };
-    await save(); // A persisted intent must precede the first external mutation.
+    // A persisted intent must precede the first external mutation; roll back if persistence fails first.
+    await persist(t, () => {
+      t.pendingRemoval = { reason, at: now() };
+    });
     try {
       await retire(guild, group, term, reason);
     } catch (e) {
@@ -149,8 +162,9 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
       p = group.lifecycle;
     if (t.attention) return Infinity;
     if (t.pendingRemoval) {
-      t.attention = '中断的卸任须核对；请检查当前任期与实际角色';
-      await save();
+      await persist(t, () => {
+        t.attention = '中断的卸任须核对；请检查当前任期与实际角色';
+      });
       await report(guild, group, '<@' + term.userId + '> ' + t.attention);
       return Infinity;
     }
@@ -171,10 +185,11 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
     }
     const id = token();
     const key = ['mrenew', guild.id, group.roleId, term.termId, id].join(':');
-    delete t.lastInquiryResult;
-    t.round = { id, version: p.version, status: 'sending' };
-    t.lastInquiry = now();
-    await save();
+    await persist(t, () => {
+      delete t.lastInquiryResult;
+      t.round = { id, version: p.version, status: 'sending' };
+      t.lastInquiry = now();
+    });
     try {
       const user = await client.users.fetch(term.userId);
       await user.send({
@@ -234,8 +249,9 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
                 return;
               const t = term.lifecycle;
               if (t.round?.status === 'sending') {
-                t.round.status = 'unknown';
-                await save();
+                await persist(t.round, () => {
+                  t.round.status = 'unknown';
+                });
                 await report(
                   guild,
                   group,
@@ -283,17 +299,11 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
           return;
         }
         if (action === 'stay') {
-          const previous = { ...t };
-          t.lastInquiryResult = 'stayed';
-          t.lastInquiry = now();
-          delete t.round;
-          try {
-            await save();
-          } catch (e) {
-            delete t.lastInquiryResult;
-            Object.assign(t, previous);
-            throw e;
-          }
+          await persist(t, () => {
+            t.lastInquiryResult = 'stayed';
+            t.lastInquiry = now();
+            delete t.round;
+          });
           await i.editReply('已记录留任。');
         } else {
           const guild = client.guilds.cache.get(gid);
