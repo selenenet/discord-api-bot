@@ -1,0 +1,332 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { DAY, enroll, occupancy, guildQueue, createLifecycle } = require('../src/middle-lifecycle');
+const { createLifecyclePanel } = require('../src/middle-lifecycle-panel');
+
+function setup(options = {}) {
+  let at = Date.now();
+  const group = {
+    roleId: 'r',
+    channelId: 'c',
+    terms: [],
+    lifecycle: { version: 1, stage: 'enforce', inquiryDays: 2, forceDays: 10, ...options },
+  };
+  const sent = [],
+    reports = [],
+    retired = [];
+  const guild = {
+    id: 'g',
+    name: 'Guild',
+    channels: { fetch: async () => ({ send: async (m) => reports.push(m.content) }) },
+  };
+  const settings = { middleManagementGroups: { r: group } };
+  const deps = {
+    settingsFor: () => settings,
+    save: async () => {},
+    run: guildQueue(),
+    now: () => at,
+    client: {
+      guilds: { cache: new Map([['g', guild]]) },
+      users: { fetch: async () => ({ send: async (m) => sent.push(m) }) },
+    },
+    retire: async (g, group, term) => {
+      retired.push(term.termId);
+      term.endedAt = at;
+    },
+    logFailure: () => {},
+  };
+  function member(id, age) {
+    const t = { userId: id, startedAt: at - age * DAY };
+    enroll(t, t.startedAt, 'testing');
+    group.terms.push(t);
+    return t;
+  }
+  function button(id, user) {
+    return {
+      isButton: () => true,
+      inGuild: () => false,
+      customId: id,
+      user: { id: user },
+      deferReply: async () => {},
+      async editReply(msg) {
+        this.response = msg;
+      },
+    };
+  }
+  const service = createLifecycle(deps);
+  return {
+    group,
+    settings,
+    guild,
+    deps,
+    member,
+    sent,
+    reports,
+    retired,
+    button,
+    service,
+    advance: (days) => {
+      at += days * DAY;
+    },
+  };
+}
+test('full-only enforcement recalculates capacity after every completed term', async () => {
+  const h = setup({ onlyWhenFull: true, capacity: 3 });
+  const first = h.member('a', 20);
+  h.member('b', 19);
+  h.member('c', 18);
+  h.group.terms.push({ userId: 'manual', startedAt: 1 });
+  h.service.start();
+  try {
+    await h.service.tick();
+    assert.deepEqual(h.retired, [first.termId]);
+  } finally {
+    h.service.stop();
+  }
+});
+test('reservations count distinct users, ignore partial failures, ended terms and expired applications', () => {
+  const h = setup();
+  h.member('a', 1);
+  h.member('ended', 2).endedAt = 5;
+  h.settings.middleApplications = ['a', 'b', 'b', 'c', 'd'].map((userId, n) => ({
+    userId,
+    status: n === 3 ? 'grant_failed' : 'pending',
+    reservations: { r: n === 4 ? 1 : 100 },
+  }));
+  assert.equal(occupancy(h.settings, 'r', 10), 2);
+  assert.equal(occupancy(h.settings, 'another', 10), 0);
+});
+test('only the target can respond; stay preserves the hard deadline; repeat and stale buttons expire', async () => {
+  const h = setup(),
+    term = h.member('a', 4);
+  h.service.start();
+  try {
+    await h.service.tick();
+    const id = h.sent[0].components[0].toJSON().components[0].custom_id;
+    const wrong = h.button(id, 'b');
+    await h.service.handle(wrong);
+    assert.match(wrong.response, /失效/);
+    const right = h.button(id, 'a');
+    await h.service.handle(right);
+    assert.match(right.response, /已记录/);
+    await h.service.handle(right);
+    assert.match(right.response, /失效/);
+    h.advance(6);
+    await h.service.tick();
+    assert.deepEqual(h.retired, [term.termId]);
+  } finally {
+    h.service.stop();
+  }
+});
+test('voluntary exit needs confirmation; old DM cannot retire a reappointed member', async () => {
+  const h = setup({ stage: 'inquiry', forceDays: 0 });
+  const original = h.member('a', 4);
+  h.service.start();
+  try {
+    await h.service.tick();
+    const leave = h.button(h.sent[0].components[0].toJSON().components[1].custom_id, 'a');
+    await h.service.handle(leave);
+    assert.equal(h.retired.length, 0);
+    const confirm = h.button(leave.response.components[0].toJSON().components[0].custom_id, 'a');
+    original.endedAt = 1;
+    const next = h.member('a', 0);
+    await h.service.handle(confirm);
+    assert.match(confirm.response, /失效/);
+    assert.equal(next.endedAt, undefined);
+    assert.equal(h.retired.length, 0);
+  } finally {
+    h.service.stop();
+  }
+});
+test('recovery reports an interrupted removal once and never retries against the current Discord role', async () => {
+  const h = setup(),
+    original = h.member('a', 12);
+  original.lifecycle.pendingRemoval = { reason: 'expiry' };
+  h.service.start();
+  try {
+    await h.service.tick();
+    await h.service.tick();
+    assert.equal(h.retired.length, 0);
+    assert.equal(h.reports.length, 1);
+    assert.ok(original.lifecycle.attention);
+  } finally {
+    h.service.stop();
+  }
+});
+test('empty / paused positions have no DM or side effects', async () => {
+  const h = setup({ stage: 'off' });
+  h.member('a', 40);
+  h.service.start();
+  try {
+    await h.service.tick();
+    assert.deepEqual(h.retired, []);
+    assert.deepEqual(h.sent, []);
+  } finally {
+    h.service.stop();
+  }
+});
+test('preview imports only reviewed terms and stale/someone else’s confirmation cannot apply', async () => {
+  const h = setup();
+  delete h.group.lifecycle;
+  h.group.terms = [{ userId: 'old', startedAt: 1000 }];
+  const panel = createLifecyclePanel({ ...h.deps, permitted: () => true, wake: () => {} });
+  const values = { mode: '询问', days: '3/10', capacity: '0', report: '', import: '全部' };
+  function i(id, modal, user = 'admin') {
+    return {
+      guildId: 'g',
+      inGuild: () => true,
+      guild: {
+        channels: {
+          fetch: async () => ({
+            isTextBased: () => true,
+            isThread: () => false,
+            permissionsFor: () => ({ has: () => true }),
+          }),
+        },
+        members: { me: {} },
+      },
+      customId: id,
+      user: { id: user },
+      isModalSubmit: () => modal,
+      fields: { getTextInputValue: (k) => values[k] },
+      deferReply: async () => {},
+      async editReply(m) {
+        this.reply = m;
+      },
+    };
+  }
+  const preview = i('mlcfg:r:0', true);
+  await panel.handle(preview);
+  const id = preview.reply.components[0].toJSON().components[0].custom_id;
+  assert.equal(h.group.lifecycle, undefined);
+  const stranger = i(id, false, 'other');
+  await panel.handle(stranger);
+  assert.match(stranger.reply, /过期/);
+  h.group.terms.push({ userId: 'late', startedAt: 2000 });
+  const changed = i(id, false);
+  await panel.handle(changed);
+  assert.match(changed.reply, /变化/);
+  const fresh = i('mlcfg:r:0', true);
+  await panel.handle(fresh);
+  const ok = i(fresh.reply.components[0].toJSON().components[0].custom_id, false);
+  await panel.handle(ok);
+  assert.equal(h.group.lifecycle.stage, 'inquiry');
+  assert.ok(h.group.terms.every((t) => t.lifecycle.startedAt > 2000));
+});
+
+test('partial multi-role approval enrolls only newly confirmed roles; retry and ambiguous ownership', async () => {
+  const { deliverApplicationRoles } = require('../src/middle-applications');
+  const roles = new Set(['A', 'uncertain']),
+    granted = [];
+  let fail = true;
+  const member = {
+    roles: {
+      cache: roles,
+      add: async (id) => {
+        if (id === 'C' && fail) throw Error('denied');
+        roles.add(id);
+        return member;
+      },
+    },
+  };
+  const group = { lifecycle: { stage: 'inquiry' } };
+  const app = { id: 'case', roleDelivery: { uncertain: 'sending' } };
+  const opts = {
+    member,
+    app,
+    roleIds: ['A', 'B', 'C', 'uncertain'],
+    guildId: 'guild',
+    approverId: 'manager',
+    settingsFor: () => ({ middleManagementGroups: { A: group, B: group, C: group, uncertain: group } }),
+    save: async () => {},
+    onRoleGranted: (_, id) => granted.push(id),
+  };
+  await assert.rejects(deliverApplicationRoles(opts), /denied/);
+  assert.deepEqual(granted, ['B']);
+  assert.equal(app.roleDelivery.C, 'sending');
+  roles.delete('B'); // This appointment ended before the independent C retry.
+  fail = false;
+  await deliverApplicationRoles(opts);
+  assert.equal(roles.has('B'), false);
+  assert.deepEqual(granted, ['B', 'C']);
+  assert.equal(app.roleDelivery.uncertain, 'unknown');
+});
+test('real removal path preserves shared roles and a newly appointed term after interrupted persistence', async () => {
+  const { retireMiddleTerm } = require('../src/middle-lifecycle');
+  const h = setup(),
+    old = h.member('a', 12);
+  h.group.companionRoleIds = ['shared', 'exclusive'];
+  const roleIds = new Set(['r', 'shared', 'exclusive', 'other']);
+  const member = {
+    id: 'a',
+    user: { bot: false },
+    roles: {
+      highest: { position: 2 },
+      cache: roleIds,
+      remove: async (id) => {
+        assert.equal(typeof id, 'string');
+        roleIds.delete(id);
+      },
+    },
+  };
+  const guild = {
+    ownerId: 'owner',
+    members: {
+      fetch: async () => member,
+      fetchMe: async () => ({ id: 'bot', roles: { highest: { position: 10 } }, permissions: { has: () => true } }),
+    },
+    roles: { fetch: async (id) => ({ id, position: 1 }) },
+  };
+  old.lifecycle.pendingRemoval = { reason: 'expired' };
+  const durable = JSON.parse(JSON.stringify(old));
+  const deps = {
+    saveGuildData: async () => {
+      throw Error('offline');
+    },
+    companionRoleIdsForMember: () => new Set(['shared']),
+    announceManagementChange: async () => true,
+    formatTenure: String,
+    logFailure: () => {},
+  };
+  await assert.rejects(retireMiddleTerm(deps, guild, h.group, old, 'expired'), /offline/);
+  assert.deepEqual([...roleIds], ['shared', 'other']);
+  h.group.terms = [durable];
+  roleIds.add('r');
+  const fresh = h.member('a', 0);
+  h.service.start();
+  try {
+    await h.service.tick();
+    assert.equal(h.retired.length, 0);
+    assert.ok(durable.lifecycle.attention);
+    assert.ok(!fresh.endedAt);
+    assert.ok(roleIds.has('r'));
+    assert.ok(roleIds.has('shared'));
+  } finally {
+    h.service.stop();
+  }
+});
+
+test('ambiguous DM delivery stays actionable across restart without duplicating the round', async () => {
+  const h = setup({ stage: 'inquiry' }),
+    t = h.member('a', 3);
+  const out = [];
+  h.deps.client.users.fetch = async () => ({
+    send: async (payload) => {
+      out.push(payload);
+      throw Error('connection reset');
+    },
+  });
+  h.service.start();
+  try {
+    await h.service.tick();
+    await h.service.tick();
+    assert.equal(out.length, 1);
+    assert.equal(t.lifecycle.round.status, 'unknown');
+    const click = h.button(out[0].components[0].toJSON().components[0].custom_id, 'a');
+    await h.service.handle(click);
+    assert.match(click.response, /已记录/);
+  } finally {
+    h.service.stop();
+  }
+});
