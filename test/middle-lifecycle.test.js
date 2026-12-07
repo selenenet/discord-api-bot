@@ -18,6 +18,7 @@ function setup(options = {}) {
   const guild = {
     id: 'g',
     name: 'Guild',
+    roles: {cache: new Map([['r',{name:'删投票·5票组'}]]), fetch:async()=>null},
     channels: { fetch: async () => ({ send: async (m) => reports.push(m.content) }) },
   };
   const settings = { middleManagementGroups: { r: group } };
@@ -103,6 +104,8 @@ test('only the target can respond; stay preserves the hard deadline; repeat and 
   h.service.start();
   try {
     await h.service.tick();
+    assert.match(h.sent[0].content, /岗位「删投票·5票组」/);
+    assert.doesNotMatch(h.sent[0].content, /<@&/);
     const id = h.sent[0].components[0].toJSON().components[0].custom_id;
     const wrong = h.button(id, 'b');
     await h.service.handle(wrong);

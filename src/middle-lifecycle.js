@@ -97,6 +97,11 @@ async function retireMiddleTerm(
   }).catch((e) => logFailure('周期卸任公示失败', e));
 }
 
+async function dmRoleName(guild, roleId) {
+  const role = guild.roles.cache.get(roleId) || await guild.roles.fetch(roleId).catch(() => null);
+  return role?.name || '身份组 ID ' + roleId;
+}
+
 function createLifecycle({ client, managedGuilds = () => client.guilds.cache.values(), settingsFor, save, run, retire, logFailure, now = Date.now }) {
   let running = false,
     busy = false,
@@ -131,9 +136,10 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
     }
     await report(guild, group, '<@' + term.userId + '> 已卸任 <@&' + group.roleId + '>（' + reason + '）。');
     try {
-      await (
-        await client.users.fetch(term.userId)
-      ).send('你在「' + guild.name + '」的中层岗位 <@&' + group.roleId + '> 已卸任（' + reason + '）。');
+      const user = await client.users.fetch(term.userId);
+      const roleName = await dmRoleName(guild, group.roleId);
+      await user.send({ content: '你在「' + guild.name + '」的中层岗位「' + roleName + '」已卸任（' + reason + '）。',
+        allowedMentions: { parse: [] } });
     } catch (e) {
       logFailure('中层卸任通知未送达', e);
     }
@@ -175,12 +181,13 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
         content:
           '「' +
           guild.name +
-          '」中层岗位 <@&' +
-          group.roleId +
-          '> 正在询问是否留任。' +
+          '」中层岗位「' +
+          (await dmRoleName(guild, group.roleId)) +
+          '」正在询问是否留任。' +
           (Number.isFinite(dueEnd)
             ? '强制卸任时间 <t:' + Math.floor(end / 1000) + ':F>，留任不会延后这个日期。'
             : ''),
+        allowedMentions: { parse: [] },
         components: [row(btn(key + ':stay', '留任'), btn(key + ':leave', '退出', true))],
       });
     } catch (e) {
