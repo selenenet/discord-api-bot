@@ -94,12 +94,23 @@ const STORAGE_MARKER = 'discord-api-bot-state-v1';
 const STORAGE_FILE_NAME = 'discord-api-bot-state.json';
 const storageChannelId = process.env.DISCORD_STORAGE_CHANNEL_ID || '';
 const speechArchiveChannelId = process.env.DISCORD_SPEECH_ARCHIVE_CHANNEL_ID || '';
+const pollArchiveChannelId = process.env.DISCORD_POLL_ARCHIVE_CHANNEL_ID || '1555055810818605107';
+const pollArchiveGuildId = process.env.DISCORD_POLL_ARCHIVE_GUILD_ID || '1554018151094689853';
+const keepGuildCommands = process.env.DISCORD_PRESERVE_GUILD_COMMANDS === '1';
+const restrictGuilds = process.env.DISCORD_RESTRICT_GUILDS === '1';
+const middlePanelAlias = process.env.DISCORD_MIDDLE_PANEL_ALIAS || '';
 const legacyStorageChannelId = process.env.DISCORD_LEGACY_STORAGE_CHANNEL_ID || '';
 function parseGuildIds(value) {
   return [...new Set((value || '').split(',').map((id) => id.trim()).filter(Boolean))];
 }
 function commandGuildIds() {
   return parseGuildIds(process.env.DISCORD_GUILD_IDS || process.env.DISCORD_GUILD_ID || '');
+}
+function isManagedGuild(guildId) {
+  return !restrictGuilds || commandGuildIds().includes(guildId);
+}
+function managedGuilds() {
+  return [...client.guilds.cache.values()].filter(guild => isManagedGuild(guild.id));
 }
 function rpgGuildIds() {
   return parseGuildIds(process.env.DISCORD_RPG_GUILD_IDS || rpgDefaultGuild);
@@ -349,11 +360,18 @@ async function registerCommands() {
   const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
   const guildIds = commandGuildIds();
   const body = commands.map((command) => command.toJSON());
+  if (middlePanelAlias) {
+    const middlePanel = body.find(command => command.name === '中层管理面板');
+    body.push({ ...middlePanel, name: middlePanelAlias, default_member_permissions: '0' });
+  }
   if (guildIds.length) {
     for (const guildId of guildIds) {
       const guildBody = DISCORD_RPG_ENABLED&&rpgGuildIds().includes(guildId) ? [...body, ...rpgCommands().map(c => c.toJSON())] : body;
       if (new Set(guildBody.map(c => (c.type || 1) + ':' + c.name)).size !== guildBody.length) throw new Error('重复的应用指令名称。');
-      await rest.put(Routes.applicationGuildCommands(process.env.DISCORD_CLIENT_ID, guildId), { body: guildBody });
+      const route = Routes.applicationGuildCommands(process.env.DISCORD_CLIENT_ID, guildId);
+      if (keepGuildCommands) {
+        for (const command of guildBody) await rest.post(route, { body: command });
+      } else await rest.put(route, { body: guildBody });
       console.log('服务器 ' + guildId + ' 已注册 ' + guildBody.length + ' 个指令' + (DISCORD_RPG_ENABLED&&rpgGuildIds().includes(guildId) ? '（含跑团）' : '') + '。');
     }
     console.log(`Registered ${commands.length} commands for ${guildIds.length} server(s).`);
@@ -3477,9 +3495,10 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.GuildModeration],
   partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User],
 });
-const middleLifecycle = createLifecycle({client, settingsFor, save:saveGuildData, run:runGuildManagement, retire:retireMiddleTerm.bind(null,{saveGuildData,announceManagementChange,companionRoleIdsForMember,formatTenure,logFailure}), logFailure});
+const middleLifecycle = createLifecycle({client, managedGuilds, settingsFor, save:saveGuildData, run:runGuildManagement, retire:retireMiddleTerm.bind(null,{saveGuildData,announceManagementChange,companionRoleIdsForMember,formatTenure,logFailure}), logFailure});
 const middleLifecyclePanel = createLifecyclePanel({settingsFor, permitted:isConfiguredSeniorManagementMember, save:saveGuildData, run:runGuildManagement, wake:middleLifecycle.wake});
 const middleApplications = createMiddleApplications({
+  managedGuilds,
   runManagement:runGuildManagement,
   onLifecycleChange:middleLifecycle.wake,
   onRoleGranted(member,roleId,app) {
@@ -3516,11 +3535,11 @@ const middleApplications = createMiddleApplications({
     }
   },
 });
-const nicknamePanel = createNicknamePanel({ client, settingsFor, save: saveGuildData, logFailure });
+const nicknamePanel = createNicknamePanel({ client, managedGuilds, settingsFor, save: saveGuildData, logFailure });
 const managementNoticeExemptions = noticeExemptions.createExemptions({ client, settingsFor, save: saveGuildData, logFailure });
 const managementNoticeAudit = noticeExemptions.createAuditPublisher({ client, settingsFor, tracks: managementTracks, announce: announceManagementChange, reconcile: (member,...args) => runGuildManagement(member.guild.id, () => reconcileManagementMember(member,...args)).finally(middleLifecycle.wake), formatTenure, logFailure });
-const purgePanel = createPurgePanel({ client, settingsFor, save: saveGuildData, logFailure,
-  protectedChannelIds: [storageChannelId, speechArchiveChannelId, legacyStorageChannelId].filter(Boolean) });
+const purgePanel = createPurgePanel({ client, managedGuilds, settingsFor, save: saveGuildData, logFailure,
+  protectedChannelIds: [storageChannelId, speechArchiveChannelId, pollArchiveChannelId, legacyStorageChannelId].filter(Boolean) });
 const scheduledPunishments = createScheduledPunishments({ client, settingsFor, save: saveGuildData, logFailure,
   guildIds: commandGuildIds,
   scopeFor: guildId => punishmentGuildIds().includes(guildId) ? punishmentGuildIds() : [guildId],
@@ -3533,7 +3552,7 @@ const scheduledPunishments = createScheduledPunishments({ client, settingsFor, s
 });
 const polls = createPolls({ client, settingsFor, guildIds: commandGuildIds, save: saveGuildData, logFailure,
   encrypt: encryptJson, decrypt: decryptJson,
-  archiveChannelId: '1555055810818605107', archiveGuildId: '1554018151094689853',
+  archiveChannelId: pollArchiveChannelId, archiveGuildId: pollArchiveGuildId,
   manager: interaction => isConfiguredSeniorManagementMember(interaction)
     || interaction.member?.permissions?.has(PermissionFlagsBits.Administrator),
   scopeFor: guildId => punishmentGuildIds().includes(guildId) ? punishmentGuildIds() : [guildId],
@@ -3568,6 +3587,7 @@ client.on('error', (error) => logFailure('Discord 客户端错误。', error));
 const handledPermissionAuditEntries = new Set();
 const permissionAuditActors = require('./permission-audit-actors').createPermissionAuditActors({ client, logFailure });
 client.on('guildAuditLogEntryCreate', async (entry, guild) => {
+  if (!isManagedGuild(guild.id)) return;
   if (handledPermissionAuditEntries.has(entry.id)) return;
   handledPermissionAuditEntries.add(entry.id);
   if (handledPermissionAuditEntries.size > 2000) handledPermissionAuditEntries.delete(handledPermissionAuditEntries.values().next().value);
@@ -3667,6 +3687,7 @@ client.on('guildAuditLogEntryCreate', async (entry, guild) => {
   }
 });
 client.on('channelCreate', async (channel) => {
+  if (!isManagedGuild(channel.guildId)) return;
   if (!channel.guild || !channelKindsForBulkPermission(channel)) return;
   if (channel.topic?.startsWith('discord-api-bot-emergency:')) return;
   const setting = guildData.settings[channel.guild.id];
@@ -3693,6 +3714,7 @@ client.on('channelCreate', async (channel) => {
   }
 });
 client.on('messageReactionAdd', async (incomingReaction, user) => {
+  if (!isManagedGuild(incomingReaction.message.guildId ?? incomingReaction.message.channel?.guildId)) return;
   if (user.id === client.user?.id || user.bot) return;
   try {
     const reaction = incomingReaction.partial ? await incomingReaction.fetch() : incomingReaction;
@@ -3746,7 +3768,7 @@ client.once('clientReady', async () => {
   await polls.start().catch((error) => logFailure('投票恢复失败，未启用投票操作。', error));
   await rpg.start().catch((error) => logFailure('跑团恢复失败，未启用跑团操作。', error));
   await reconcileLongTimeouts();
-  for (const guild of client.guilds.cache.values()) {
+  for (const guild of managedGuilds()) {
     const setting = settingsFor(guild.id);
     const tracks = [];
     const seniorTrack = managementTrack(setting, 'senior');
@@ -3770,6 +3792,7 @@ client.once('clientReady', async () => {
   setInterval(() => processSchedules().catch((error) => logFailure('Schedule processing failed.', error)), 60 * 60 * 1000).unref();
 });
 client.on('guildMemberUpdate', (oldMember, newMember) => {
+  if (!isManagedGuild(newMember.guild.id)) return;
   if (storageReady) middleApplications.onMember(newMember, false, oldMember);
   if (storageReady) nicknamePanel.onMember(newMember);
   const setting = guildData.settings[newMember.guild.id];
@@ -3801,6 +3824,7 @@ client.on('guildMemberUpdate', (oldMember, newMember) => {
   }
 });
 client.on('guildMemberRemove', (member) => {
+  if (!isManagedGuild(member.guild.id)) return;
   if (storageReady) middleApplications.onMember(member, true);
   if (storageReady) nicknamePanel.onMember(member);
   const setting = guildData.settings[member.guild.id];
@@ -3811,10 +3835,12 @@ client.on('guildMemberRemove', (member) => {
 });
 
 client.on('guildMemberAdd', (member) => {
+  if (!isManagedGuild(member.guild.id)) return;
   if (storageReady) middleApplications.onMember(member);
   if (storageReady) nicknamePanel.onMember(member);
 });
 client.on('raw', (packet) => {
+  if (!isManagedGuild(packet.d?.guild_id)) return;
   if (storageReady) { middleApplications.onRaw(packet); nicknamePanel.onRaw(packet); }
   if(!storageReady||!['GUILD_MEMBER_UPDATE','GUILD_MEMBER_ADD','GUILD_MEMBER_REMOVE'].includes(packet.t))return;
   const guild=client.guilds.cache.get(packet.d?.guild_id),id=packet.d?.user?.id;
@@ -4191,6 +4217,9 @@ async function handleEmergencyChannelInteraction(interaction) {
 }
 
 client.on('interactionCreate', async (interaction) => {
+  const lifecycleDirectMessage = !interaction.guildId && interaction.customId?.startsWith('mrenew:')
+    && isManagedGuild(interaction.customId.split(':')[1]);
+  if (!isManagedGuild(interaction.guildId) && !lifecycleDirectMessage) return;
   if (!storageReady) {
     if (interaction.isRepliable() && !interaction.replied && !interaction.deferred) {
       await interaction.reply({ content: '机器人正在连接私密存储，请稍后重试。', flags: MessageFlags.Ephemeral }).catch(() => {});
@@ -5051,7 +5080,7 @@ client.on('interactionCreate', async (interaction) => {
     return;
   }
   if (!interaction.isChatInputCommand() && !messageCommand && !userCommand && !punishmentForm) return;
-  let commandName = interaction.commandName;
+  let commandName = interaction.commandName === middlePanelAlias ? '中层管理面板' : interaction.commandName;
   let options = interaction.options;
   try {
     if ((messageCommand || userCommand) && ['处罚', '永封'].includes(commandName)) {
@@ -6027,6 +6056,12 @@ client.on('interactionCreate', async (interaction) => {
 });
 
 async function main() {
+  if ((keepGuildCommands || restrictGuilds || middlePanelAlias) && !commandGuildIds().length) {
+    throw new Error('此部署模式必须配置 DISCORD_GUILD_IDS。');
+  }
+  if (restrictGuilds && (!isManagedGuild(pollArchiveGuildId) || punishmentGuildIds().some(id => !isManagedGuild(id)))) {
+    throw new Error('投票留档和处罚同步必须位于已配置的服务器。');
+  }
   if (!storageChannelId) throw new Error('请先在 .env 配置 DISCORD_STORAGE_CHANNEL_ID（私密存储频道 ID）。');
   if(rpgDatabase)await rpgDatabase.acquireLease(process.env.DISCORD_CLIENT_ID);
   await registerCommands();

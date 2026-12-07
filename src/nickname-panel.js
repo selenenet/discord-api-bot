@@ -10,7 +10,7 @@ const nicknameCommand = new SlashCommandBuilder().setName('违规改名面板')
 const row = (component) => new ActionRowBuilder().addComponents(component);
 const hasRole = (member, id) => Boolean(id && member.roles.cache.has(id));
 
-function createNicknamePanel({ client, settingsFor, save, logFailure }) {
+function createNicknamePanel({ client, managedGuilds = () => client.guilds.cache.values(), settingsFor, save, logFailure }) {
   const sessions = new Map();
   const pending = new Map();
   const actions = new Set();
@@ -108,7 +108,7 @@ function createNicknamePanel({ client, settingsFor, save, logFailure }) {
   }
   function start() {
     const reconcile = () => {
-      for (const guild of client.guilds.cache.values()) {
+      for (const guild of managedGuilds()) {
         for (const id of Object.keys(policy(guild.id).locks)) queue(guild, id);
       }
     };

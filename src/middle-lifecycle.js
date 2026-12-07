@@ -94,7 +94,7 @@ async function retireMiddleTerm(
   }).catch((e) => logFailure('周期卸任公示失败', e));
 }
 
-function createLifecycle({ client, settingsFor, save, run, retire, logFailure, now = Date.now }) {
+function createLifecycle({ client, managedGuilds = () => client.guilds.cache.values(), settingsFor, save, run, retire, logFailure, now = Date.now }) {
   let running = false,
     busy = false,
     dirty = false;
@@ -203,7 +203,7 @@ function createLifecycle({ client, settingsFor, save, run, retire, logFailure, n
     dirty = false;
     let next = Infinity;
     try {
-      for (const guild of client.guilds.cache.values()) {
+      for (const guild of managedGuilds()) {
         const settings = settingsFor(guild.id);
         for (const group of Object.values(settings.middleManagementGroups || {})) {
           if (!enabled(group)) continue;

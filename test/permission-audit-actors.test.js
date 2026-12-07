@@ -77,6 +77,7 @@ test('the live audit route skips every permission side effect for uncached bots 
     sendPermissionAlert: async () => effects.push('notice'), console: { warn: () => effects.push('warning') },
     guardedPermissionKeys: ['ManageRoles'], escalationPermissionKeys: new Set(), permissionNamesForBits: () => ['ManageRoles'], permissionLabel: x => x,
     EmbedBuilder: D.EmbedBuilder, logFailure: (_, e) => { throw e; } };
+  context.isManagedGuild = () => true;
   vm.runInNewContext(source.slice(begin, end), context);
   const guild = { id: 'guild', roles: { cache: new Map() }, channels: { cache: new Map() } }, entries = [
     { action: D.AuditLogEvent.RoleUpdate, changes: [{ key: 'permissions', old: '0', new: String(bits) }] },

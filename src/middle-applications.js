@@ -61,7 +61,7 @@ async function deliverApplicationRoles({member, roleIds, app, guildId, approverI
 }
 
 function createMiddleApplications(deps) {
-  const { client, settingsFor, save, managerRoleId, logFailure, afterGrant } = deps;
+  const { client, managedGuilds = () => client.guilds.cache.values(), settingsFor, save, managerRoleId, logFailure, afterGrant } = deps;
   const runManagement = deps.runManagement || ((_guildId, fn) => fn());
   const lifecycleChanged = deps.onLifecycleChange || (() => {});
   const sessions = new Map();
@@ -929,7 +929,7 @@ function createMiddleApplications(deps) {
       if (running) return;
       running = true;
       try {
-        for (const guild of client.guilds.cache.values()) {
+        for (const guild of managedGuilds()) {
           const { panels, applications } = state(guild.id);
           if (!refreshCards && !Object.keys(panels).length && !applications.some((app) =>
             app.status === 'executing'

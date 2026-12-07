@@ -21,7 +21,7 @@ const snowflakeAt = (time) => (BigInt(time - 1420070400000) << 22n).toString();
 const channelList = (ids) => ids.slice(0, 20).map((id) => `<#${id}>`).join('、')
   + (ids.length > 20 ? ` 等 ${ids.length} 个位置` : '') || '无';
 
-function createPurgePanel({ client, settingsFor, save, logFailure, protectedChannelIds = [] }) {
+function createPurgePanel({ client, managedGuilds = () => client.guilds.cache.values(), settingsFor, save, logFailure, protectedChannelIds = [] }) {
   const sessions = new Map();
   const confirmations = new Map();
   const running = new Map();
@@ -276,7 +276,7 @@ function createPurgePanel({ client, settingsFor, save, logFailure, protectedChan
   }
   async function start() {
     let changed = false;
-    for (const guild of client.guilds.cache.values()) {
+    for (const guild of managedGuilds()) {
       for (const job of state(guild.id).jobs) if (active.has(job.status)) {
         job.status = 'paused'; job.failure = '部署重启后已暂停；请有操作身份组者重新确认继续。'; changed = true;
       }
