@@ -237,7 +237,7 @@ function recoverPunishmentFromConfirmationMessage(interaction) {
 }
 
 const commands = [
-  ...['处罚', '永封', '删帖', '锁定并关闭', '管理删帖', '管理锁定', '解锁', '管理解锁'].map((name) =>
+  ...['处罚', '永封', '锁定并关闭', '管理删帖', '管理锁定', '解锁', '管理解锁'].map((name) =>
     new ContextMenuCommandBuilder().setName(name).setType(ApplicationCommandType.Message)),
   ...['处罚', '永封'].map((name) =>
     new ContextMenuCommandBuilder().setName(name).setType(ApplicationCommandType.User)),
@@ -304,11 +304,6 @@ const commands = [
     .addStringOption((o) => o.setName('链接').setDescription('粘贴本服务器的帖子链接').setRequired(true).setMaxLength(200))
     .addStringOption((o) => o.setName('操作').setDescription('要申请的帖子操作').setRequired(true)
       .addChoices({ name: '锁定', value: 'lock' }, { name: '关闭', value: 'close' }, { name: '锁定并关闭', value: 'lock-close' })),
-  new SlashCommandBuilder()
-    .setName('内容删除申请').setDescription('申请删除指定消息或整个帖子')
-    .addStringOption((o) => o.setName('链接').setDescription('粘贴本服务器的消息或帖子链接').setRequired(true).setMaxLength(200))
-    .addStringOption((o) => o.setName('目标类型').setDescription('选择删除一条消息还是整个帖子').setRequired(true)
-      .addChoices({ name: '一条消息', value: 'message' }, { name: '整个帖子', value: 'thread' })),
   new SlashCommandBuilder()
     .setName('管理组面板').setDescription('配置管理组任命、卸任和公示名单')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
@@ -5038,7 +5033,7 @@ client.on('interactionCreate', async (interaction) => {
     return;
   }
   const messageCommand = interaction.isMessageContextMenuCommand()
-    && ['处罚', '永封', '删帖', '锁定并关闭', '管理删帖', '管理锁定', '解锁', '管理解锁'].includes(interaction.commandName);
+    && ['处罚', '永封', '锁定并关闭', '管理删帖', '管理锁定', '解锁', '管理解锁'].includes(interaction.commandName);
   const userCommand = interaction.isUserContextMenuCommand()
     && ['处罚', '永封'].includes(interaction.commandName);
   const punishmentForm = interaction.isModalSubmit()
@@ -5163,10 +5158,7 @@ client.on('interactionCreate', async (interaction) => {
       }
     } else if (messageCommand) {
       values = { 链接: interaction.targetMessage.url };
-      if (commandName === '删帖') {
-        commandName = '内容删除申请';
-        values.目标类型 = 'thread';
-      } else if (commandName === '锁定并关闭') {
+      if (commandName === '锁定并关闭') {
         commandName = '帖子操作申请';
         values.操作 = 'lock-close';
       }
@@ -5257,7 +5249,7 @@ client.on('interactionCreate', async (interaction) => {
       return;
     }
 
-    if (commandName === '帖子操作申请' || commandName === '内容删除申请') {
+    if (commandName === '帖子操作申请') {
       const setting = settingsFor(interaction.guildId);
       const link = options.getString('链接', true).trim();
       const parsed = parseDiscordMessageLink(link);
@@ -5274,32 +5266,25 @@ client.on('interactionCreate', async (interaction) => {
         await interaction.editReply('只有已配置的操作员身份组成员可以提交版务申请。');
         return;
       }
-      const isThreadAction = commandName === '帖子操作申请';
-      const action = isThreadAction ? options.getString('操作', true) : options.getString('目标类型', true);
-      const actionLabel = isThreadAction
-        ? ({ lock: '锁定帖子', close: '关闭帖子', 'lock-close': '锁定并关闭帖子' })[action]
-        : action === 'thread' ? '删除整个帖子' : '删除指定消息';
+      const action = options.getString('操作', true);
+      const actionLabel = ({ lock: '锁定帖子', close: '关闭帖子', 'lock-close': '锁定并关闭帖子' })[action];
       const approvalChannel = await interaction.guild.channels.fetch(setting.moderationApprovalChannelId);
       if (!approvalChannel?.isTextBased?.() || !approvalChannel.send) {
         await interaction.editReply('配置的审批频道当前不可用，请管理员检查面板设置。');
         return;
       }
       const proposal = {
-        id: randomBytes(6).toString('hex'), guildId: interaction.guildId, kind: isThreadAction ? 'thread-action' : 'delete',
+        id: randomBytes(6).toString('hex'), guildId: interaction.guildId, kind: 'thread-action',
         requesterId: interaction.user.id, targetLink: link, channelId: parsed.channelId, threadId: parsed.threadId, messageId: parsed.messageId,
-        action, actionLabel, deleteTargetType: isThreadAction ? null : action,
+        action, actionLabel, deleteTargetType: null,
         status: 'pending_operator', operatorVotes: [], reviewerVotes: [],
-        operatorVotesRequired: isThreadAction ? setting.threadOperatorVotesRequired || 2 : setting.deleteOperatorVotesRequired || 2,
+        operatorVotesRequired: setting.threadOperatorVotesRequired || 2,
         reviewerVotesRequired: setting.moderationReviewerVotesRequired || 2,
         createdAt: Date.now(), approvalChannelId: approvalChannel.id,
       };
-      if (!isThreadAction && !setting.moderationReviewerRoleId) {
-        await interaction.editReply('删除申请还需要先配置审核员身份组。');
-        return;
-      }
       try {
         const target = await resolveModerationTarget(interaction.guild, proposal);
-        if (isThreadAction && !target.channel.isThread()) throw new Error('这个链接没有指向帖子，请粘贴帖子内消息链接。');
+        if (!target.channel.isThread()) throw new Error('这个链接没有指向帖子，请粘贴帖子内消息链接。');
       } catch (error) {
         await interaction.editReply(`目标无法用于此申请：${error.message}`);
         return;
@@ -5331,30 +5316,22 @@ client.on('interactionCreate', async (interaction) => {
           const approvalMessage = await approvalChannel.send({ embeds: [moderationProposalEmbed(proposal)], components: moderationVoteComponents(proposal), allowedMentions: { parse: [] } });
           proposal.approvalMessageId = approvalMessage.id;
           if (proposal.operatorVotes.length >= proposal.operatorVotesRequired) {
-            if (isThreadAction) {
-              proposal.status = 'executing';
-              await saveGuildData();
-              await approvalMessage.edit({ embeds: [moderationProposalEmbed(proposal)], components: [] });
-              try {
-                await executeModerationProposal(interaction.guild, proposal);
-                proposal.status = 'completed';
-              } catch (error) {
-                proposal.status = 'failed';
-                proposal.failure = String(error.message || '操作失败').slice(0, 300);
-                logFailure('达到门槛后执行帖子操作失败。', error);
-              }
-            } else {
-              proposal.status = 'pending_reviewer';
+            proposal.status = 'executing';
+            await saveGuildData();
+            await approvalMessage.edit({ embeds: [moderationProposalEmbed(proposal)], components: [] });
+            try {
+              await executeModerationProposal(interaction.guild, proposal);
+              proposal.status = 'completed';
+            } catch (error) {
+              proposal.status = 'failed';
+              proposal.failure = String(error.message || '操作失败').slice(0, 300);
+              logFailure('达到门槛后执行帖子操作失败。', error);
             }
             await saveGuildData();
-            await approvalMessage.edit({ embeds: [moderationProposalEmbed(proposal)], components: proposal.status === 'pending_reviewer' ? moderationVoteComponents(proposal) : [] });
-            if (proposal.status === 'pending_reviewer') {
-              await approvalChannel.send({ content: `<@&${setting.moderationReviewerRoleId}> 删除申请已通过操作员阶段，请前往审批卡投票：https://discord.com/channels/${proposal.guildId}/${proposal.approvalChannelId}/${proposal.approvalMessageId}（编号：${proposal.id}）。`, allowedMentions: { parse: [], roles: [setting.moderationReviewerRoleId] } }).catch((error) => logFailure('审核员阶段提及发送失败。', error));
-            }
+            await approvalMessage.edit({ embeds: [moderationProposalEmbed(proposal)], components: [] });
           }
           await saveGuildData();
           if (proposal.status === 'pending_operator') await notifyModerationOffice(interaction.guild, proposal, setting.moderationOperatorRoleIds || [], '版务操作员审批');
-          else if (proposal.status === 'pending_reviewer' && setting.moderationReviewerRoleId) await notifyModerationOffice(interaction.guild, proposal, [setting.moderationReviewerRoleId], '删除申请审核阶段');
           await interaction.editReply(`申请已提交到 <#${approvalChannel.id}>，申请编号：${proposal.id}。`);
         } catch (error) {
           guildData.moderationProposals = guildData.moderationProposals.filter((item) => item.id !== proposal.id);
