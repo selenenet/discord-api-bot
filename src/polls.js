@@ -432,6 +432,7 @@ function createPolls(deps) {
     const component = (interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()) && interaction.customId.startsWith('poll-');
     if (!command && !component) return false;
     try {
+      if (!archiveChannelId) throw new Error('本实例尚未配置投票留档，请联系管理员。');
       if (!started) throw new Error('投票功能正在恢复加密记录，请稍后再试。');
       const [action, id] = (interaction.customId || '').split(':');
       if (command && interaction.commandName === '投票' && !interaction.options.getString('主题')) {

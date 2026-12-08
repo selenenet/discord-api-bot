@@ -1,3 +1,4 @@
+const { enabled: lifecycleEnabled, occupancy, DAY } = require('./middle-lifecycle');
 const { randomBytes } = require('node:crypto');
 const {
   SlashCommandBuilder, PermissionFlagsBits, ChannelType, MessageFlags, EmbedBuilder,
@@ -30,8 +31,39 @@ const awardRoleIds = (record) => [...new Set(Array.isArray(record.roleIds)
 const awardMentions = (record) => awardRoleIds(record).map((id) => `<@&${id}>`).join('、') || '未设置';
 const memberLockKey = (guildId, userId) => `member:${guildId}:${userId}`;
 
+async function deliverApplicationRoles({member, roleIds, app, guildId, approverId, settingsFor, save, onRoleGranted}) {
+  // Single-role PUTs preserve unrelated roles changed concurrently; retries
+  // only deliver missing roles if an earlier batch stopped partway through.
+  for (const id of roleIds) {
+    const group = settingsFor(guildId).middleManagementGroups?.[id];
+    const tracked = lifecycleEnabled(group);
+    // A later resignation is authoritative even if another award in this application still needs retrying.
+    if (app.roleDelivery?.[id] === 'granted') continue;
+    if (hasRole(member, id)) {
+      // A role already present at retry may have been added outside the bot.
+      if (app.roleDelivery?.[id] === 'sending') app.roleDelivery[id] = 'unknown';
+      continue;
+    }
+    if (tracked) {
+      app.roleDelivery ||= {};
+      app.roleDelivery[id] = 'sending';
+      await save();
+    }
+    member = await member.roles.add(id, `中层申请 ${app.id} 由 ${approverId} 审批通过`);
+    if (tracked) {
+      app.roleDelivery[id] = 'granted';
+      onRoleGranted?.(member,id,app);
+      delete app.reservations?.[id];
+      await save();
+    }
+  }
+  return member;
+}
+
 function createMiddleApplications(deps) {
-  const { client, settingsFor, save, managerRoleId, logFailure, afterGrant } = deps;
+  const { client, managedGuilds = () => client.guilds.cache.values(), settingsFor, save, managerRoleId, logFailure, afterGrant } = deps;
+  const runManagement = deps.runManagement || ((_guildId, fn) => fn());
+  const lifecycleChanged = deps.onLifecycleChange || (() => {});
   const sessions = new Map();
   const retryConfirmations = new Map();
   const locks = new Set();
@@ -422,7 +454,10 @@ function createMiddleApplications(deps) {
     const message = await channel.messages.fetch(app.approvalMessageId);
     await message.edit(approvalPayload(app));
   }
-  async function submit(interaction, config) {
+  function submit(interaction, config) {
+    return runManagement(interaction.guildId, () => submitLocked(interaction, config)).finally(lifecycleChanged);
+  }
+  async function submitLocked(interaction, config) {
     config = JSON.parse(JSON.stringify(config));
     const applications = state(interaction.guildId).applications;
     const key = memberLockKey(interaction.guildId, interaction.user.id);
@@ -447,6 +482,14 @@ function createMiddleApplications(deps) {
         userId: member.id, roleId: roleIds[0], roleIds, prerequisiteRoleIds: [...config.prerequisiteRoleIds],
         reason, votesRequired: config.votesRequired, approverIds: [], status: 'pending',
         createdAt: Date.now(), approvalChannelId: channel.id, approvalMessageId: null };
+      for (const id of roleIds) {
+        const group = settingsFor(interaction.guildId).middleManagementGroups?.[id];
+        if (lifecycleEnabled(group) && group.lifecycle.onlyWhenFull && !hasRole(member,id)
+            && occupancy(settingsFor(interaction.guildId), id, app.createdAt) < group.lifecycle.capacity) {
+          app.reservations ||= {};
+          app.reservations[id] = app.createdAt + 7 * DAY;
+        }
+      }
       applications.push(app);
       try { await save(); } catch (error) { applications.splice(applications.indexOf(app), 1); throw error; }
       try {
@@ -467,7 +510,10 @@ function createMiddleApplications(deps) {
       await interaction.editReply(`申请已提交（${app.id}）。管理组审批通过后会自动发放身份组；你可点击公开面板的“我的申请”查看进度。`);
     } finally { locks.delete(key); }
   }
-  async function review(interaction, app, reject, rejectionReason, sourceMessageId = interaction.message?.id) {
+  function review(interaction, ...args) {
+    return runManagement(interaction.guildId, () => reviewLocked(interaction,...args)).finally(lifecycleChanged);
+  }
+  async function reviewLocked(interaction, app, reject, rejectionReason, sourceMessageId = interaction.message?.id) {
     const key = memberLockKey(interaction.guildId, app.userId);
     if (locks.has(key)) throw new Error('这项申请正在处理另一项操作，请稍后重试。');
     locks.add(key);
@@ -507,15 +553,12 @@ function createMiddleApplications(deps) {
           for (const id of roleIds) await grantableRole(interaction.guild, id);
           let member = await interaction.guild.members.fetch({ user: app.userId, force: true });
           if (!prerequisitesMet(member, app.prerequisiteRoleIds)) throw new Error('申请人已不再持有全部前置身份组，未发放。');
-          // Single-role PUTs preserve unrelated roles changed concurrently; retries
-          // only deliver missing roles if an earlier batch stopped partway through.
-          for (const id of roleIds) if (!hasRole(member, id)) {
-            member = await member.roles.add(id, `中层申请 ${app.id} 由 ${interaction.user.id} 审批通过`);
-          }
+          member = await deliverApplicationRoles({member, roleIds, app, guildId: interaction.guildId,
+            approverId: interaction.user.id, settingsFor, save, onRoleGranted: deps.onRoleGranted});
           app.status = 'completed';
           freezeSuccessReplies(interaction.guild, app);
           await save();
-          await afterGrant(member, roleIds).catch((error) => logFailure('中层申请配套身份同步失败。', error));
+          await afterGrant(member, roleIds, app).catch((error) => logFailure('中层申请配套身份同步失败。', error));
           onMember(member);
         } catch (error) {
           // If role delivery succeeded but persistence failed, keep an executing
@@ -835,14 +878,17 @@ function createMiddleApplications(deps) {
           const previous = JSON.parse(JSON.stringify(app));
           const member = await guild.members.fetch({ user: app.userId, force: true }).catch(() => null);
           const ids = awardRoleIds(app);
-          app.status = ids.length && ids.every((id) => hasRole(member, id)) ? 'completed' : 'grant_failed';
+          app.status = ids.length && ids.every((id) => app.roleDelivery?.[id] === 'granted' || hasRole(member, id)) ? 'completed' : 'grant_failed';
+          for (const id of ids) {
+            if (app.roleDelivery?.[id] === 'sending') app.roleDelivery[id] = 'unknown';
+          }
           if (app.status === 'grant_failed') app.failure = '部署重启后未确认身份组已发放；请管理组重试。';
           else { delete app.failure; freezeSuccessReplies(guild, app); }
           try { await save(); } catch (error) {
             Object.keys(app).forEach((field) => delete app[field]); Object.assign(app, previous); throw error;
           }
           changed = true;
-          if (app.status === 'completed' && member) await afterGrant(member, ids).catch((error) => logFailure('恢复中层申请配套身份失败。', error));
+          if (app.status === 'completed' && member) await afterGrant(member, ids, app).catch((error) => logFailure('恢复中层申请配套身份失败。', error));
         }
         if (app.status === 'pending' && !app.approvalMessageId) {
           app.status = 'delivery_failed'; app.failure = '申请提交期间重启，申请卡未完整保存；请重新提交。'; await save();
@@ -883,13 +929,13 @@ function createMiddleApplications(deps) {
       if (running) return;
       running = true;
       try {
-        for (const guild of client.guilds.cache.values()) {
+        for (const guild of managedGuilds()) {
           const { panels, applications } = state(guild.id);
           if (!refreshCards && !Object.keys(panels).length && !applications.some((app) =>
             app.status === 'executing'
             || (app.status === 'rejected' && ['pending', 'sending'].includes(app.rejectionNotification?.status))
             || (app.status === 'completed' && successReplies(app).some((reply) => ['pending', 'sending'].includes(reply.status))))) continue;
-          try { await recover(guild, refreshCards); await refreshPublic(guild); }
+          try { await runManagement(guild.id, () => recover(guild, refreshCards)); await refreshPublic(guild); }
           catch (error) { logFailure('中层申请启动/定期同步失败。', error); }
         }
       } finally { running = false; }
@@ -900,4 +946,4 @@ function createMiddleApplications(deps) {
   return { handle, onMember, onRaw, start };
 }
 
-module.exports = { createMiddleApplications, configurationCommand, prerequisitesMet };
+module.exports = { createMiddleApplications, configurationCommand, prerequisitesMet, deliverApplicationRoles };

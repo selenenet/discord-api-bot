@@ -31,6 +31,10 @@ const {
   ButtonStyle, ChannelSelectMenuBuilder, RoleSelectMenuBuilder, UserSelectMenuBuilder,
   ModalBuilder, LabelBuilder, StringSelectMenuBuilder, TextInputBuilder, TextInputStyle, EmbedBuilder, Partials, Options,
 } = require('discord.js');
+const { createLifecycle, retireMiddleTerm, enabled: lifecycleEnabled, enroll: enrollMiddleTerm, guildQueue } = require('./middle-lifecycle');
+const { createLifecyclePanel } = require('./middle-lifecycle-panel');
+const runGuildManagement = guildQueue();
+const observedMiddleRemovals = new WeakSet();
 const { createMiddleApplications, configurationCommand: middleApplicationCommand } = require('./middle-applications');
 const { createNicknamePanel, nicknameCommand } = require('./nickname-panel');
 const { createPurgePanel, purgeCommand } = require('./purge-panel');
@@ -91,12 +95,24 @@ const STORAGE_MARKER = 'discord-api-bot-state-v1';
 const STORAGE_FILE_NAME = 'discord-api-bot-state.json';
 const storageChannelId = process.env.DISCORD_STORAGE_CHANNEL_ID || '';
 const speechArchiveChannelId = process.env.DISCORD_SPEECH_ARCHIVE_CHANNEL_ID || '';
+const { resolvePollArchive, syncGuildCommands } = require('./guild-registration');
+const pollArchive = resolvePollArchive(process.env, commandGuildIds());
+const { channelId: pollArchiveChannelId, guildId: pollArchiveGuildId } = pollArchive;
+const keepGuildCommands = process.env.DISCORD_PRESERVE_GUILD_COMMANDS === '1';
+const restrictGuilds = process.env.DISCORD_RESTRICT_GUILDS === '1';
+const middlePanelAlias = process.env.DISCORD_MIDDLE_PANEL_ALIAS || '';
 const legacyStorageChannelId = process.env.DISCORD_LEGACY_STORAGE_CHANNEL_ID || '';
 function parseGuildIds(value) {
   return [...new Set((value || '').split(',').map((id) => id.trim()).filter(Boolean))];
 }
 function commandGuildIds() {
   return parseGuildIds(process.env.DISCORD_GUILD_IDS || process.env.DISCORD_GUILD_ID || '');
+}
+function isManagedGuild(guildId) {
+  return !restrictGuilds || commandGuildIds().includes(guildId);
+}
+function managedGuilds() {
+  return [...client.guilds.cache.values()].filter(guild => isManagedGuild(guild.id));
 }
 function rpgGuildIds() {
   return parseGuildIds(process.env.DISCORD_RPG_GUILD_IDS || rpgDefaultGuild);
@@ -221,7 +237,7 @@ function recoverPunishmentFromConfirmationMessage(interaction) {
 }
 
 const commands = [
-  ...['处罚', '永封', '删帖', '锁定并关闭', '管理删帖', '管理锁定', '解锁', '管理解锁'].map((name) =>
+  ...['处罚', '永封', '锁定并关闭', '管理删帖', '管理锁定', '解锁', '管理解锁'].map((name) =>
     new ContextMenuCommandBuilder().setName(name).setType(ApplicationCommandType.Message)),
   ...['处罚', '永封'].map((name) =>
     new ContextMenuCommandBuilder().setName(name).setType(ApplicationCommandType.User)),
@@ -289,11 +305,6 @@ const commands = [
     .addStringOption((o) => o.setName('操作').setDescription('要申请的帖子操作').setRequired(true)
       .addChoices({ name: '锁定', value: 'lock' }, { name: '关闭', value: 'close' }, { name: '锁定并关闭', value: 'lock-close' })),
   new SlashCommandBuilder()
-    .setName('内容删除申请').setDescription('申请删除指定消息或整个帖子')
-    .addStringOption((o) => o.setName('链接').setDescription('粘贴本服务器的消息或帖子链接').setRequired(true).setMaxLength(200))
-    .addStringOption((o) => o.setName('目标类型').setDescription('选择删除一条消息还是整个帖子').setRequired(true)
-      .addChoices({ name: '一条消息', value: 'message' }, { name: '整个帖子', value: 'thread' })),
-  new SlashCommandBuilder()
     .setName('管理组面板').setDescription('配置管理组任命、卸任和公示名单')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
   new SlashCommandBuilder()
@@ -311,8 +322,7 @@ const commands = [
   nicknameCommand,
   purgeCommand,
   ...scheduledPunishmentCommands,
-  pollCommand,
-  pollPanelCommand,
+  ...(pollArchiveChannelId ? [pollCommand, pollPanelCommand] : []),
   new SlashCommandBuilder()
     .setName('中层管理名单').setDescription('查看当前中层管理成员和任职时间')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
@@ -346,11 +356,19 @@ async function registerCommands() {
   const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
   const guildIds = commandGuildIds();
   const body = commands.map((command) => command.toJSON());
+  if (middlePanelAlias) {
+    const middlePanel = body.find(command => command.name === '中层管理面板');
+    body.push({ ...middlePanel, name: middlePanelAlias, default_member_permissions: '0' });
+  }
   if (guildIds.length) {
     for (const guildId of guildIds) {
       const guildBody = DISCORD_RPG_ENABLED&&rpgGuildIds().includes(guildId) ? [...body, ...rpgCommands().map(c => c.toJSON())] : body;
       if (new Set(guildBody.map(c => (c.type || 1) + ':' + c.name)).size !== guildBody.length) throw new Error('重复的应用指令名称。');
-      await rest.put(Routes.applicationGuildCommands(process.env.DISCORD_CLIENT_ID, guildId), { body: guildBody });
+      const route = Routes.applicationGuildCommands(process.env.DISCORD_CLIENT_ID, guildId);
+      if (keepGuildCommands) {
+        const changed = await syncGuildCommands(rest, route, guildBody);
+        console.log('服务器 ' + guildId + ' 本次写入 ' + changed + ' 条命令。');
+      } else await rest.put(route, { body: guildBody });
       console.log('服务器 ' + guildId + ' 已注册 ' + guildBody.length + ' 个指令' + (DISCORD_RPG_ENABLED&&rpgGuildIds().includes(guildId) ? '（含跑团）' : '') + '。');
     }
     console.log(`Registered ${commands.length} commands for ${guildIds.length} server(s).`);
@@ -1045,7 +1063,7 @@ async function processSchedules() {
 }
 
 async function processSchedulesUnlocked() {
-  await processWarnings({state:()=>guildData,fetchUser:id=>client.users.fetch(id),fetchGuild:id=>client.guilds.fetch(id),save:saveGuildData,onError:logFailure});
+  await processWarnings({isManagedGuild,state:()=>guildData,fetchUser:id=>client.users.fetch(id),fetchGuild:id=>client.guilds.fetch(id),save:saveGuildData,onError:logFailure});
 }
 
 function punishmentPanelEmbed(guildId) {
@@ -1797,6 +1815,7 @@ function schedulePersistedManagementDeleteConfirmations() {
   const retired = [];
   let changed = false;
   for (const proposal of guildData.moderationProposals || []) {
+    if (!isManagedGuild(proposal.guildId)) continue;
     if (proposal.kind !== 'management-delete' || proposal.status !== 'awaiting_management_confirmation') continue;
     const yesVoterIds = new Set((proposal.managementVotes || []).filter((vote) => vote.choice === 'yes').map((vote) => vote.userId));
     const pending = proposal.pendingManagementConfirmation;
@@ -2043,6 +2062,7 @@ function managementPanelComponents(guildId, tier = 'senior') {
         new ButtonBuilder().setCustomId(`${prefix}-create:${guildId}`).setLabel('创建实时名单子区').setStyle(ButtonStyle.Primary),
         new ButtonBuilder().setCustomId(`${prefix}-announcement:${guildId}`).setLabel('创建任免公示子区').setStyle(ButtonStyle.Secondary),
         new ButtonBuilder().setCustomId(`${prefix}-companion-config:${guildId}`).setLabel('配置配套身份组').setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId('midmgmt-cycle:'+guildId).setLabel('周期清退').setStyle(ButtonStyle.Secondary),
         noticeExemptions.button(guildId),
       ),
       new ActionRowBuilder().addComponents(new UserSelectMenuBuilder().setCustomId(`${prefix}-appoint:${guildId}`)
@@ -2229,8 +2249,8 @@ async function syncManagementCompanionRolesForMember(member, previousRoleIds = [
   if (roles.some((role) => !role || role.managed || role.id === member.guild.id || role.position >= bot.roles.highest.position)) {
     throw new Error('配套身份组无效或层级不低于 Bot；无法同步发放/移除。');
   }
-  if (addRoleIds.length) await member.roles.add(addRoleIds, '自动同步管理身份组配套身份');
-  if (removeRoleIds.length) await member.roles.remove(removeRoleIds, '管理身份已变更，移除不再适用的配套身份组');
+  for (const id of addRoleIds) await member.roles.add(id, '自动同步管理身份组配套身份');
+  for (const id of removeRoleIds) await member.roles.remove(id, '管理身份已变更，移除不再适用的配套身份组');
   return { granted: addRoleIds.length, removed: removeRoleIds.length };
 }
 
@@ -2280,7 +2300,10 @@ async function syncManagementCompanionRoles(guild, previousRoleIds = []) {
   return { configured: true, granted, removed, failed, holders };
 }
 
-async function syncManagementRole(guild, tier = 'senior', memberList = null, roleId = null) {
+function syncManagementRole(guild, tier = 'senior', memberList = null, roleId = null) {
+  return runGuildManagement(guild.id, () => syncManagementRoleLocked(guild,tier,memberList,roleId)).finally(middleLifecycle.wake);
+}
+async function syncManagementRoleLocked(guild, tier, memberList, roleId) {
   const setting = settingsFor(guild.id);
   const track = managementTrack(setting, tier, roleId);
   if (!track.roleId || !track.channelId) return false;
@@ -2405,7 +2428,7 @@ function scheduleManagementMemberSync(member, hasRole, tier = 'senior', roleId =
       const fresh=await member.guild.members.fetch({user:member.id,force:true,cache:false}).catch(e=>{if(Number(e.code)===10007)return null;throw e;});
       await reconcileManagementMember(fresh||member,!!fresh?.roles.cache.has(managementTrack(settingsFor(member.guild.id),tier,roleId).roleId),tier,roleId);
     };
-    current().catch((error) => logFailure(`${managementTrack(settingsFor(member.guild.id), tier, roleId).label}成员同步失败。`, error));
+    runGuildManagement(member.guild.id,current).then(()=>middleLifecycle.wake()).catch((error) => logFailure(`${managementTrack(settingsFor(member.guild.id), tier, roleId).label}成员同步失败。`, error));
   }, 1200);
   managementSyncTimers.set(key, timer);
 }
@@ -2469,7 +2492,7 @@ async function executeManagementAction(guild, { action, memberIds, moderator, re
     throw new Error(`${track.label}身份组或公示频道尚未正确配置。`);
   }
   const [botMember, members] = await Promise.all([
-    guild.members.fetchMe(), Promise.all(memberIds.map((id) => guild.members.fetch(id))),
+    guild.members.fetchMe(), Promise.all(memberIds.map((id) => guild.members.fetch({user:id,force:true}))),
   ]);
   if (role.position >= botMember.roles.highest.position) throw new Error('机器人身份组必须高于管理组身份组。');
   const companionRoleResults = await Promise.all((track.companionRoleIds || []).map((id) => guild.roles.fetch(id).catch(() => null)));
@@ -2499,9 +2522,22 @@ async function executeManagementAction(guild, { action, memberIds, moderator, re
     const startedAt = Date.now();
     for (const member of members) {
       if (terms.some((term) => term.userId === member.id && !term.endedAt)) continue;
+      const newlyAwarded = !member.roles.cache.has(role.id);
       const addRoles = [role, ...companionRoles].filter((targetRole) => !member.roles.cache.has(targetRole.id));
-      if (addRoles.length) await member.roles.add(addRoles, `管理组任命：${reason || '未填写理由'}`);
-      terms.push({ userId: member.id, startedAt, appointedBy: moderator.id, appointmentReason: reason || '' });
+      const managed = tier === 'middle' && newlyAwarded && lifecycleEnabled(track.group);
+      if (managed) {
+        track.group.appointmentIntents ||= {};
+        track.group.appointmentIntents[member.id] = {at:startedAt, by:moderator.id};
+        await saveGuildData();
+      }
+      for (const addRole of addRoles) await member.roles.add(addRole.id, `管理组任命：${reason || '未填写理由'}`);
+      const newTerm = { userId: member.id, startedAt, appointedBy: moderator.id, appointmentReason: reason || '' };
+      terms.push(newTerm);
+      if (managed) {
+        delete track.group.appointmentIntents[member.id];
+        enrollMiddleTerm(newTerm,startedAt,'面板任命');
+        await saveGuildData();
+      }
       records.push({ member });
     }
     if (!records.length) return { message: '所选成员已经全部在任，没有重复添加。', updated: false };
@@ -2517,7 +2553,7 @@ async function executeManagementAction(guild, { action, memberIds, moderator, re
     const futureCompanionRoleIds = companionRoleIdsForMember(member, new Set([role.id]));
     const removeRoles = [role, ...companionRoles.filter((companionRole) => !futureCompanionRoleIds.has(companionRole.id))]
       .filter((targetRole) => member.roles.cache.has(targetRole.id));
-    if (removeRoles.length) await member.roles.remove(removeRoles, `管理组卸任：${reason || '未填写理由'}`);
+    for (const removeRole of removeRoles) await member.roles.remove(removeRole.id, `管理组卸任：${reason || '未填写理由'}`);
     if (activeTerm) {
       activeTerm.endedAt = endedAt;
       activeTerm.resignedBy = moderator.id;
@@ -2538,7 +2574,7 @@ async function executeManagementAction(guild, { action, memberIds, moderator, re
 let renewingTimeouts=false;
 async function reconcileLongTimeouts() {
   if(renewingTimeouts)return;renewingTimeouts=true;
-  try {await renewLongTimeouts({jobs:()=>longTimeouts,remove:job=>{longTimeouts=longTimeouts.filter(j=>j!==job);},
+  try {await renewLongTimeouts({isManagedGuild,jobs:()=>longTimeouts,remove:job=>{longTimeouts=longTimeouts.filter(j=>j!==job);},
     fetchMember:async job=>{const guild=await client.guilds.fetch(job.guildId);return guild.members.fetch({user:job.userId,force:true,cache:false});},
     renew:(member,ms,job)=>member.timeout(ms,job.reason||'Scheduled long timeout refresh'),save:saveTimeouts,
     onError:error=>logFailure('Could not refresh a long timeout.',error),refreshWindow:TIMEOUT_REFRESH,day:DAY});
@@ -3461,10 +3497,38 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.GuildModeration],
   partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User],
 });
+const middleLifecycle = createLifecycle({client, managedGuilds, settingsFor, save:saveGuildData, run:runGuildManagement, retire:retireMiddleTerm.bind(null,{wasRemoved: term => observedMiddleRemovals.has(term),saveGuildData,announceManagementChange,companionRoleIdsForMember,formatTenure,logFailure}), logFailure});
+const middleLifecyclePanel = createLifecyclePanel({settingsFor, permitted:isConfiguredSeniorManagementMember, save:saveGuildData, run:runGuildManagement, wake:middleLifecycle.wake});
 const middleApplications = createMiddleApplications({
+  managedGuilds,
+  runManagement:runGuildManagement,
+  onLifecycleChange:middleLifecycle.wake,
+  onRoleGranted(member,roleId,app) {
+    const group=settingsFor(member.guild.id).middleManagementGroups?.[roleId];
+    if (!lifecycleEnabled(group)) return;
+    const prior = group.terms.find(t => t.userId === member.id && !t.endedAt);
+    // The award path verified the role was absent before sending the successful single-role PUT.
+    if (prior) {
+      prior.endedAt = Date.now();
+      prior.resignationReason = '本次重新发放前已确认成员不再持有旧岗位';
+    }
+    const term = {userId:member.id,startedAt:Date.now(),appointedBy:app.decidedBy,appointmentReason:'中层申请 '+app.id};
+    group.terms.push(term);
+    scheduleManagementRoster(member.guild,'middle',roleId);
+    app.lifecycleAppointments ||= {};
+    app.lifecycleAppointments[roleId] = term.startedAt;
+    enrollMiddleTerm(term,term.startedAt,'审批 '+app.id);
+    middleLifecycle.wake();
+  },
   client, settingsFor, save: saveGuildData, logFailure,
   managerRoleId: (guildId) => settingsFor(guildId).managementRoleId,
-  afterGrant: async (member, roleIds) => {
+  afterGrant: async (member, roleIds, app) => {
+    for (const [roleId, startedAt] of Object.entries(app?.lifecycleAppointments || {})) {
+      const terms = settingsFor(member.guild.id).middleManagementGroups?.[roleId]?.terms || [];
+      if (!terms.some(t => t.userId === member.id && t.startedAt === startedAt && !t.endedAt)) continue;
+      await announceManagementChange(member.guild, {action:'任命',records:[{member}],moderator:{id:app.decidedBy},
+        startedAt,reason:'中层申请审批通过',tier:'middle',roleId});
+    }
     await syncManagementCompanionRolesForMember(member);
     for (const roleId of roleIds) {
       if (settingsFor(member.guild.id).middleManagementGroups?.[roleId]) {
@@ -3473,11 +3537,11 @@ const middleApplications = createMiddleApplications({
     }
   },
 });
-const nicknamePanel = createNicknamePanel({ client, settingsFor, save: saveGuildData, logFailure });
+const nicknamePanel = createNicknamePanel({ client, managedGuilds, settingsFor, save: saveGuildData, logFailure });
 const managementNoticeExemptions = noticeExemptions.createExemptions({ client, settingsFor, save: saveGuildData, logFailure });
-const managementNoticeAudit = noticeExemptions.createAuditPublisher({ client, settingsFor, tracks: managementTracks, announce: announceManagementChange, reconcile: reconcileManagementMember, formatTenure, logFailure });
-const purgePanel = createPurgePanel({ client, settingsFor, save: saveGuildData, logFailure,
-  protectedChannelIds: [storageChannelId, speechArchiveChannelId, legacyStorageChannelId].filter(Boolean) });
+const managementNoticeAudit = noticeExemptions.createAuditPublisher({ client, settingsFor, tracks: managementTracks, announce: announceManagementChange, reconcile: (member,...args) => runGuildManagement(member.guild.id, () => reconcileManagementMember(member,...args)).finally(middleLifecycle.wake), formatTenure, logFailure });
+const purgePanel = createPurgePanel({ client, managedGuilds, settingsFor, save: saveGuildData, logFailure,
+  protectedChannelIds: [storageChannelId, speechArchiveChannelId, pollArchiveChannelId, legacyStorageChannelId].filter(Boolean) });
 const scheduledPunishments = createScheduledPunishments({ client, settingsFor, save: saveGuildData, logFailure,
   guildIds: commandGuildIds,
   scopeFor: guildId => punishmentGuildIds().includes(guildId) ? punishmentGuildIds() : [guildId],
@@ -3490,7 +3554,7 @@ const scheduledPunishments = createScheduledPunishments({ client, settingsFor, s
 });
 const polls = createPolls({ client, settingsFor, guildIds: commandGuildIds, save: saveGuildData, logFailure,
   encrypt: encryptJson, decrypt: decryptJson,
-  archiveChannelId: '1555055810818605107', archiveGuildId: '1554018151094689853',
+  archiveChannelId: pollArchiveChannelId, archiveGuildId: pollArchiveGuildId,
   manager: interaction => isConfiguredSeniorManagementMember(interaction)
     || interaction.member?.permissions?.has(PermissionFlagsBits.Administrator),
   scopeFor: guildId => punishmentGuildIds().includes(guildId) ? punishmentGuildIds() : [guildId],
@@ -3525,6 +3589,7 @@ client.on('error', (error) => logFailure('Discord 客户端错误。', error));
 const handledPermissionAuditEntries = new Set();
 const permissionAuditActors = require('./permission-audit-actors').createPermissionAuditActors({ client, logFailure });
 client.on('guildAuditLogEntryCreate', async (entry, guild) => {
+  if (!isManagedGuild(guild.id)) return;
   if (handledPermissionAuditEntries.has(entry.id)) return;
   handledPermissionAuditEntries.add(entry.id);
   if (handledPermissionAuditEntries.size > 2000) handledPermissionAuditEntries.delete(handledPermissionAuditEntries.values().next().value);
@@ -3624,6 +3689,7 @@ client.on('guildAuditLogEntryCreate', async (entry, guild) => {
   }
 });
 client.on('channelCreate', async (channel) => {
+  if (!isManagedGuild(channel.guildId)) return;
   if (!channel.guild || !channelKindsForBulkPermission(channel)) return;
   if (channel.topic?.startsWith('discord-api-bot-emergency:')) return;
   const setting = guildData.settings[channel.guild.id];
@@ -3650,6 +3716,7 @@ client.on('channelCreate', async (channel) => {
   }
 });
 client.on('messageReactionAdd', async (incomingReaction, user) => {
+  if (!isManagedGuild(incomingReaction.message.guildId ?? incomingReaction.message.channel?.guildId)) return;
   if (user.id === client.user?.id || user.bot) return;
   try {
     const reaction = incomingReaction.partial ? await incomingReaction.fetch() : incomingReaction;
@@ -3700,10 +3767,10 @@ client.once('clientReady', async () => {
   nicknamePanel.start();
   await purgePanel.start().catch((error) => logFailure('冲水任务恢复状态保存失败；未自动执行删除。', error));
   await scheduledPunishments.start().catch((error) => logFailure('预约处罚恢复失败，未启动自动执行。', error));
-  await polls.start().catch((error) => logFailure('投票恢复失败，未启用投票操作。', error));
+  if (pollArchiveChannelId) await polls.start().catch((error) => logFailure('投票恢复失败，未启用投票操作。', error));
   await rpg.start().catch((error) => logFailure('跑团恢复失败，未启用跑团操作。', error));
   await reconcileLongTimeouts();
-  for (const guild of client.guilds.cache.values()) {
+  for (const guild of managedGuilds()) {
     const setting = settingsFor(guild.id);
     const tracks = [];
     const seniorTrack = managementTrack(setting, 'senior');
@@ -3721,11 +3788,13 @@ client.once('clientReady', async () => {
     }
     await syncManagementCompanionRoles(guild).catch((error) => logFailure('管理组配套身份组同步失败。', error));
   }
+  middleLifecycle.start();
   setInterval(() => reconcileLongTimeouts().catch((error) => logFailure('Timeout scheduler failed.', error)), 60 * 60 * 1000);
   await processSchedules().catch((error) => logFailure('Schedule startup processing failed.', error));
   setInterval(() => processSchedules().catch((error) => logFailure('Schedule processing failed.', error)), 60 * 60 * 1000).unref();
 });
 client.on('guildMemberUpdate', (oldMember, newMember) => {
+  if (!isManagedGuild(newMember.guild.id)) return;
   if (storageReady) middleApplications.onMember(newMember, false, oldMember);
   if (storageReady) nicknamePanel.onMember(newMember);
   const setting = guildData.settings[newMember.guild.id];
@@ -3735,12 +3804,30 @@ client.on('guildMemberUpdate', (oldMember, newMember) => {
     const mainRoleChanged = oldMember.roles.cache.has(track.roleId) !== newMember.roles.cache.has(track.roleId);
     const companionChanged = (track.companionRoleIds || []).some((companionRoleId) =>
       oldMember.roles.cache.has(companionRoleId) !== newMember.roles.cache.has(companionRoleId));
+    if (tier === 'middle' && mainRoleChanged && !newMember.roles.cache.has(track.roleId)) {
+      // Capture the exact term before delayed reconciliation can observe a new appointment.
+      const oldTerm = track.terms.find(term => term.userId === newMember.id && !term.endedAt);
+      const alreadyObserved = Boolean(oldTerm && observedMiddleRemovals.has(oldTerm));
+      if (oldTerm?.lifecycle) observedMiddleRemovals.add(oldTerm);
+      if (oldTerm?.lifecycle && !alreadyObserved && !oldTerm.lifecycle.pendingRemoval) {
+        runGuildManagement(newMember.guild.id, async () => {
+          if (!oldTerm.endedAt) {
+            oldTerm.endedAt = Date.now();
+            oldTerm.resignationReason = '检测到中层岗位已移除';
+            await saveGuildData();
+            await announceManagementChange(newMember.guild, {action:'卸任',records:[{member:newMember,tenure:formatTenure(oldTerm.endedAt-oldTerm.startedAt)}],
+              moderator:client.user, endedAt:oldTerm.endedAt, tier, roleId:track.roleId,unknownOperator:true});
+          }
+        }).catch(e=>logFailure('中层移除记录保存失败',e));
+      }
+    }
     if (mainRoleChanged || companionChanged) {
       scheduleManagementMemberSync(newMember, newMember.roles.cache.has(track.roleId), tier, roleId);
     }
   }
 });
 client.on('guildMemberRemove', (member) => {
+  if (!isManagedGuild(member.guild.id)) return;
   if (storageReady) middleApplications.onMember(member, true);
   if (storageReady) nicknamePanel.onMember(member);
   const setting = guildData.settings[member.guild.id];
@@ -3751,16 +3838,40 @@ client.on('guildMemberRemove', (member) => {
 });
 
 client.on('guildMemberAdd', (member) => {
+  if (!isManagedGuild(member.guild.id)) return;
   if (storageReady) middleApplications.onMember(member);
   if (storageReady) nicknamePanel.onMember(member);
 });
 client.on('raw', (packet) => {
+  if (!isManagedGuild(packet.d?.guild_id)) return;
   if (storageReady) { middleApplications.onRaw(packet); nicknamePanel.onRaw(packet); }
   if(!storageReady||!['GUILD_MEMBER_UPDATE','GUILD_MEMBER_ADD','GUILD_MEMBER_REMOVE'].includes(packet.t))return;
   const guild=client.guilds.cache.get(packet.d?.guild_id),id=packet.d?.user?.id;
   const setting=guildData.settings[guild?.id];if(!guild||!id||!setting)return;
   const roles=new Set(packet.d.roles||[]);
-  for(const [tier,roleId,track]of managementTracks(setting))if(track.roleId&&(roles.has(track.roleId)||track.terms.some(t=>t.userId===id&&!t.endedAt)||(track.companionRoleIds||[]).some(r=>roles.has(r))))scheduleManagementMemberSync({guild,id},roles.has(track.roleId),tier,roleId);
+  const cached=guild.members?.cache?.get?.(id);
+  const roleListKnown=packet.t==='GUILD_MEMBER_REMOVE'||Array.isArray(packet.d.roles);
+  for(const [tier,roleId,track]of managementTracks(setting)){
+    if(!track.roleId)continue;
+    if(tier==='middle'&&roleListKnown&&!roles.has(track.roleId)&&(packet.t==='GUILD_MEMBER_REMOVE'||!cached||cached.roles.cache.has(track.roleId))){
+      // Uncached members emit guildMemberAvailable instead of guildMemberUpdate; capture the retired term immediately.
+      const oldTerm=track.terms.find(term=>term.userId===id&&!term.endedAt);
+      const alreadyObserved=Boolean(oldTerm&&observedMiddleRemovals.has(oldTerm));
+      if(oldTerm?.lifecycle)observedMiddleRemovals.add(oldTerm);
+      if(oldTerm?.lifecycle&&!alreadyObserved&&!oldTerm.lifecycle.pendingRemoval){
+        runGuildManagement(guild.id,async()=>{
+          if(!oldTerm.endedAt){
+            oldTerm.endedAt=Date.now();
+            oldTerm.resignationReason='检测到中层岗位已移除';
+            await saveGuildData();
+            await announceManagementChange(guild,{action:'卸任',records:[{member:{id},tenure:formatTenure(oldTerm.endedAt-oldTerm.startedAt)}],
+              moderator:client.user,endedAt:oldTerm.endedAt,tier,roleId:track.roleId,unknownOperator:true});
+          }
+        }).catch(e=>logFailure('中层移除记录保存失败',e));
+      }
+    }
+    if(roles.has(track.roleId)||track.terms.some(t=>t.userId===id&&!t.endedAt)||(track.companionRoleIds||[]).some(r=>roles.has(r)))scheduleManagementMemberSync({guild,id},roles.has(track.roleId),tier,roleId);
+  }
 });
 
 async function handleManagementSpeechVerification(interaction) {
@@ -4131,6 +4242,11 @@ async function handleEmergencyChannelInteraction(interaction) {
 }
 
 client.on('interactionCreate', async (interaction) => {
+  const lifecycleDirectMessage = !interaction.guildId && interaction.customId?.startsWith('mrenew:')
+    && isManagedGuild(interaction.customId.split(':')[1]);
+  const archiveButton = interaction.guildId === pollArchiveGuildId && interaction.channelId === pollArchiveChannelId
+    && interaction.isButton() && interaction.customId.startsWith('poll-record:');
+  if (!isManagedGuild(interaction.guildId) && !lifecycleDirectMessage && !archiveButton) return;
   if (!storageReady) {
     if (interaction.isRepliable() && !interaction.replied && !interaction.deferred) {
       await interaction.reply({ content: '机器人正在连接私密存储，请稍后重试。', flags: MessageFlags.Ephemeral }).catch(() => {});
@@ -4138,6 +4254,8 @@ client.on('interactionCreate', async (interaction) => {
     return;
   }
   console.log(`收到 Discord 交互：${interaction.isChatInputCommand() ? `/${interaction.commandName}` : interaction.isContextMenuCommand() ? `右键/${interaction.commandName}` : interaction.isButton() ? '按钮' : interaction.isModalSubmit() ? '表单' : interaction.isStringSelectMenu() || interaction.isRoleSelectMenu() || interaction.isChannelSelectMenu() ? '菜单' : '交互'}（交互 ID ${interaction.id}，PID ${process.pid}）`);
+  if (interaction.customId?.startsWith('mrenew:') && await middleLifecycle.handle(interaction)) return;
+  if (interaction.customId?.startsWith('ml') && await middleLifecyclePanel.handle(interaction)) return;
   if (await rpg.handle(interaction)) return;
   if (await middleApplications.handle(interaction)) return;
   if (await nicknamePanel.handle(interaction)) return;
@@ -4166,10 +4284,11 @@ client.on('interactionCreate', async (interaction) => {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     try {
       const reason = interaction.fields.getTextInputValue('reason').trim();
-      const result = await executeManagementAction(interaction.guild, {
+      const result = await runGuildManagement(interaction.guildId, () => executeManagementAction(interaction.guild, {
         action: pending.action === 'mgmt-appoint' ? '任命' : '卸任',
         memberIds: pending.memberIds, moderator: interaction.user, reason, tier: pending.tier, roleId: pending.roleId,
-      });
+      }));
+      middleLifecycle.wake();
       await interaction.editReply(result.message);
     } catch (error) {
       logFailure('管理组理由提交失败。', error);
@@ -4555,6 +4674,12 @@ client.on('interactionCreate', async (interaction) => {
           if (Date.now() - session.updatedAt > 30 * 60 * 1000) pendingManagementPanelSelections.delete(key);
         }
         const session = pendingManagementPanelSelections.get(sessionKey) || { updatedAt: Date.now() };
+        if (tier === 'middle' && rawAction === 'midmgmt-cycle' && interaction.isButton()) {
+          const group = settingsFor(guildId).middleManagementGroups?.[session.roleId];
+          if (!group?.channelId) await interaction.reply({content:'请先选择已配置实时名单的中层岗位。',flags:MessageFlags.Ephemeral});
+          else await middleLifecyclePanel.modal(interaction, group);
+          return;
+        }
         if (tier === 'middle' && rawAction === 'midmgmt-role' && interaction.isRoleSelectMenu()) {
           await interaction.deferUpdate();
           const role = await interaction.guild.roles.fetch(interaction.values[0]);
@@ -4935,7 +5060,7 @@ client.on('interactionCreate', async (interaction) => {
     return;
   }
   const messageCommand = interaction.isMessageContextMenuCommand()
-    && ['处罚', '永封', '删帖', '锁定并关闭', '管理删帖', '管理锁定', '解锁', '管理解锁'].includes(interaction.commandName);
+    && ['处罚', '永封', '锁定并关闭', '管理删帖', '管理锁定', '解锁', '管理解锁'].includes(interaction.commandName);
   const userCommand = interaction.isUserContextMenuCommand()
     && ['处罚', '永封'].includes(interaction.commandName);
   const punishmentForm = interaction.isModalSubmit()
@@ -4982,7 +5107,7 @@ client.on('interactionCreate', async (interaction) => {
     return;
   }
   if (!interaction.isChatInputCommand() && !messageCommand && !userCommand && !punishmentForm) return;
-  let commandName = interaction.commandName;
+  let commandName = interaction.commandName === middlePanelAlias ? '中层管理面板' : interaction.commandName;
   let options = interaction.options;
   try {
     if ((messageCommand || userCommand) && ['处罚', '永封'].includes(commandName)) {
@@ -5060,10 +5185,7 @@ client.on('interactionCreate', async (interaction) => {
       }
     } else if (messageCommand) {
       values = { 链接: interaction.targetMessage.url };
-      if (commandName === '删帖') {
-        commandName = '内容删除申请';
-        values.目标类型 = 'thread';
-      } else if (commandName === '锁定并关闭') {
+      if (commandName === '锁定并关闭') {
         commandName = '帖子操作申请';
         values.操作 = 'lock-close';
       }
@@ -5154,7 +5276,7 @@ client.on('interactionCreate', async (interaction) => {
       return;
     }
 
-    if (commandName === '帖子操作申请' || commandName === '内容删除申请') {
+    if (commandName === '帖子操作申请') {
       const setting = settingsFor(interaction.guildId);
       const link = options.getString('链接', true).trim();
       const parsed = parseDiscordMessageLink(link);
@@ -5171,32 +5293,25 @@ client.on('interactionCreate', async (interaction) => {
         await interaction.editReply('只有已配置的操作员身份组成员可以提交版务申请。');
         return;
       }
-      const isThreadAction = commandName === '帖子操作申请';
-      const action = isThreadAction ? options.getString('操作', true) : options.getString('目标类型', true);
-      const actionLabel = isThreadAction
-        ? ({ lock: '锁定帖子', close: '关闭帖子', 'lock-close': '锁定并关闭帖子' })[action]
-        : action === 'thread' ? '删除整个帖子' : '删除指定消息';
+      const action = options.getString('操作', true);
+      const actionLabel = ({ lock: '锁定帖子', close: '关闭帖子', 'lock-close': '锁定并关闭帖子' })[action];
       const approvalChannel = await interaction.guild.channels.fetch(setting.moderationApprovalChannelId);
       if (!approvalChannel?.isTextBased?.() || !approvalChannel.send) {
         await interaction.editReply('配置的审批频道当前不可用，请管理员检查面板设置。');
         return;
       }
       const proposal = {
-        id: randomBytes(6).toString('hex'), guildId: interaction.guildId, kind: isThreadAction ? 'thread-action' : 'delete',
+        id: randomBytes(6).toString('hex'), guildId: interaction.guildId, kind: 'thread-action',
         requesterId: interaction.user.id, targetLink: link, channelId: parsed.channelId, threadId: parsed.threadId, messageId: parsed.messageId,
-        action, actionLabel, deleteTargetType: isThreadAction ? null : action,
+        action, actionLabel, deleteTargetType: null,
         status: 'pending_operator', operatorVotes: [], reviewerVotes: [],
-        operatorVotesRequired: isThreadAction ? setting.threadOperatorVotesRequired || 2 : setting.deleteOperatorVotesRequired || 2,
+        operatorVotesRequired: setting.threadOperatorVotesRequired || 2,
         reviewerVotesRequired: setting.moderationReviewerVotesRequired || 2,
         createdAt: Date.now(), approvalChannelId: approvalChannel.id,
       };
-      if (!isThreadAction && !setting.moderationReviewerRoleId) {
-        await interaction.editReply('删除申请还需要先配置审核员身份组。');
-        return;
-      }
       try {
         const target = await resolveModerationTarget(interaction.guild, proposal);
-        if (isThreadAction && !target.channel.isThread()) throw new Error('这个链接没有指向帖子，请粘贴帖子内消息链接。');
+        if (!target.channel.isThread()) throw new Error('这个链接没有指向帖子，请粘贴帖子内消息链接。');
       } catch (error) {
         await interaction.editReply(`目标无法用于此申请：${error.message}`);
         return;
@@ -5228,30 +5343,22 @@ client.on('interactionCreate', async (interaction) => {
           const approvalMessage = await approvalChannel.send({ embeds: [moderationProposalEmbed(proposal)], components: moderationVoteComponents(proposal), allowedMentions: { parse: [] } });
           proposal.approvalMessageId = approvalMessage.id;
           if (proposal.operatorVotes.length >= proposal.operatorVotesRequired) {
-            if (isThreadAction) {
-              proposal.status = 'executing';
-              await saveGuildData();
-              await approvalMessage.edit({ embeds: [moderationProposalEmbed(proposal)], components: [] });
-              try {
-                await executeModerationProposal(interaction.guild, proposal);
-                proposal.status = 'completed';
-              } catch (error) {
-                proposal.status = 'failed';
-                proposal.failure = String(error.message || '操作失败').slice(0, 300);
-                logFailure('达到门槛后执行帖子操作失败。', error);
-              }
-            } else {
-              proposal.status = 'pending_reviewer';
+            proposal.status = 'executing';
+            await saveGuildData();
+            await approvalMessage.edit({ embeds: [moderationProposalEmbed(proposal)], components: [] });
+            try {
+              await executeModerationProposal(interaction.guild, proposal);
+              proposal.status = 'completed';
+            } catch (error) {
+              proposal.status = 'failed';
+              proposal.failure = String(error.message || '操作失败').slice(0, 300);
+              logFailure('达到门槛后执行帖子操作失败。', error);
             }
             await saveGuildData();
-            await approvalMessage.edit({ embeds: [moderationProposalEmbed(proposal)], components: proposal.status === 'pending_reviewer' ? moderationVoteComponents(proposal) : [] });
-            if (proposal.status === 'pending_reviewer') {
-              await approvalChannel.send({ content: `<@&${setting.moderationReviewerRoleId}> 删除申请已通过操作员阶段，请前往审批卡投票：https://discord.com/channels/${proposal.guildId}/${proposal.approvalChannelId}/${proposal.approvalMessageId}（编号：${proposal.id}）。`, allowedMentions: { parse: [], roles: [setting.moderationReviewerRoleId] } }).catch((error) => logFailure('审核员阶段提及发送失败。', error));
-            }
+            await approvalMessage.edit({ embeds: [moderationProposalEmbed(proposal)], components: [] });
           }
           await saveGuildData();
           if (proposal.status === 'pending_operator') await notifyModerationOffice(interaction.guild, proposal, setting.moderationOperatorRoleIds || [], '版务操作员审批');
-          else if (proposal.status === 'pending_reviewer' && setting.moderationReviewerRoleId) await notifyModerationOffice(interaction.guild, proposal, [setting.moderationReviewerRoleId], '删除申请审核阶段');
           await interaction.editReply(`申请已提交到 <#${approvalChannel.id}>，申请编号：${proposal.id}。`);
         } catch (error) {
           guildData.moderationProposals = guildData.moderationProposals.filter((item) => item.id !== proposal.id);
@@ -5305,50 +5412,52 @@ client.on('interactionCreate', async (interaction) => {
     if (commandName === '管理组卸任' || commandName === '中层管理卸任') {
       const tier = commandName === '中层管理卸任' ? 'middle' : 'senior';
       const roleId = tier === 'middle' ? options.getRole('身份组', true).id : null;
-      const setting = settingsFor(interaction.guildId);
-      const track = managementTrack(setting, tier, roleId);
-      if (!track.roleId || !track.channelId) {
-        await interaction.editReply(`${track.label}面板尚未配置身份组或公示频道，请联系服务器管理员。`);
-        return;
-      }
-      const member = await interaction.guild.members.fetch(interaction.user.id);
-      const role = await interaction.guild.roles.fetch(track.roleId);
-      const botMember = await interaction.guild.members.fetchMe();
-      if (!role || !member.roles.cache.has(role.id)) {
-        await interaction.editReply(`你当前没有${track.label}身份，无法卸任。`);
-        return;
-      }
-      if (role.position >= botMember.roles.highest.position) {
-        await interaction.editReply('机器人身份组必须高于管理组身份组，才能办理卸任。');
-        return;
-      }
-      const endedAt = Date.now();
-      const activeTerm = track.terms.find((term) => term.userId === member.id && !term.endedAt);
-      const reason = options.getString('理由')?.trim() || '';
-      const companionRoleResults = await Promise.all(track.companionRoleIds.map((id) => interaction.guild.roles.fetch(id).catch(() => null)));
-      const companionRoles = companionRoleResults.filter(Boolean);
-      if (companionRoles.some((companionRole) => (companionRole.managed || companionRole.position >= botMember.roles.highest.position)
-        && member.roles.cache.has(companionRole.id))) {
-        await interaction.editReply('机器人身份组必须高于全部配套身份组，才能一并办理卸任。');
-        return;
-      }
-      const remainingCompanionRoleIds = companionRoleIdsForMember(member, new Set([role.id]));
-      const rolesToRemove = [role, ...companionRoles.filter((companionRole) => !remainingCompanionRoleIds.has(companionRole.id))]
-        .filter((targetRole) => member.roles.cache.has(targetRole.id));
-      await member.roles.remove(rolesToRemove, `管理组成员自行卸任`);
-      if (activeTerm) {
-        activeTerm.endedAt = endedAt;
-        activeTerm.resignedBy = interaction.user.id;
-        activeTerm.resignationReason = reason;
-      } else {
-        track.terms.push({ userId: member.id, startedAt: null, endedAt, appointedBy: null,
-          appointmentReason: '机器人开始记录前已持有身份组', resignedBy: interaction.user.id, resignationReason: reason });
-      }
-      await saveGuildData();
-      const record = { member: interaction.user, tenure: activeTerm ? formatTenure(endedAt - activeTerm.startedAt) : '任命时间未记录' };
-      const announced = await announceManagementChange(interaction.guild, { action: '卸任', records: [record], moderator: interaction.user, endedAt, reason, tier, roleId: track.roleId });
-      await interaction.editReply(announced ? '已为你办理卸任，并更新公示记录和当前名单。' : '已移除你的管理组身份，但公示频道发送失败，请联系管理员检查频道权限。');
-      return;
+      return await runGuildManagement(interaction.guildId, async () => {
+        const setting = settingsFor(interaction.guildId);
+        const track = managementTrack(setting, tier, roleId);
+        if (!track.roleId || !track.channelId) {
+          await interaction.editReply(`${track.label}面板尚未配置身份组或公示频道，请联系服务器管理员。`);
+          return;
+        }
+        const member = await interaction.guild.members.fetch(interaction.user.id);
+        const role = await interaction.guild.roles.fetch(track.roleId);
+        const botMember = await interaction.guild.members.fetchMe();
+        if (!role || !member.roles.cache.has(role.id)) {
+          await interaction.editReply(`你当前没有${track.label}身份，无法卸任。`);
+          return;
+        }
+        if (role.position >= botMember.roles.highest.position) {
+          await interaction.editReply('机器人身份组必须高于管理组身份组，才能办理卸任。');
+          return;
+        }
+        const endedAt = Date.now();
+        const activeTerm = track.terms.find((term) => term.userId === member.id && !term.endedAt);
+        const reason = options.getString('理由')?.trim() || '';
+        const companionRoleResults = await Promise.all(track.companionRoleIds.map((id) => interaction.guild.roles.fetch(id).catch(() => null)));
+        const companionRoles = companionRoleResults.filter(Boolean);
+        if (companionRoles.some((companionRole) => (companionRole.managed || companionRole.position >= botMember.roles.highest.position)
+          && member.roles.cache.has(companionRole.id))) {
+          await interaction.editReply('机器人身份组必须高于全部配套身份组，才能一并办理卸任。');
+          return;
+        }
+        const remainingCompanionRoleIds = companionRoleIdsForMember(member, new Set([role.id]));
+        const rolesToRemove = [role, ...companionRoles.filter((companionRole) => !remainingCompanionRoleIds.has(companionRole.id))]
+          .filter((targetRole) => member.roles.cache.has(targetRole.id));
+        for (const item of rolesToRemove) await member.roles.remove(item.id, `管理组成员自行卸任`);
+        if (activeTerm) {
+          activeTerm.endedAt = endedAt;
+          activeTerm.resignedBy = interaction.user.id;
+          activeTerm.resignationReason = reason;
+        } else {
+          track.terms.push({ userId: member.id, startedAt: null, endedAt, appointedBy: null,
+            appointmentReason: '机器人开始记录前已持有身份组', resignedBy: interaction.user.id, resignationReason: reason });
+        }
+        await saveGuildData();
+        const record = { member: interaction.user, tenure: activeTerm ? formatTenure(endedAt - activeTerm.startedAt) : '任命时间未记录' };
+        const announced = await announceManagementChange(interaction.guild, { action: '卸任', records: [record], moderator: interaction.user, endedAt, reason, tier, roleId: track.roleId });
+        await interaction.editReply(announced ? '已为你办理卸任，并更新公示记录和当前名单。' : '已移除你的管理组身份，但公示频道发送失败，请联系管理员检查频道权限。');
+        middleLifecycle.wake();
+      });
     }
 
     if (commandName === '处罚' || commandName === '永封') {
@@ -5956,6 +6065,12 @@ client.on('interactionCreate', async (interaction) => {
 });
 
 async function main() {
+  if ((keepGuildCommands || restrictGuilds || middlePanelAlias) && !commandGuildIds().length) {
+    throw new Error('此部署模式必须配置 DISCORD_GUILD_IDS。');
+  }
+  if (restrictGuilds && punishmentGuildIds().some(id => !isManagedGuild(id))) {
+    throw new Error('处罚同步必须位于已配置的服务器。');
+  }
   if (!storageChannelId) throw new Error('请先在 .env 配置 DISCORD_STORAGE_CHANNEL_ID（私密存储频道 ID）。');
   if(rpgDatabase)await rpgDatabase.acquireLease(process.env.DISCORD_CLIENT_ID);
   await registerCommands();
@@ -5972,7 +6087,28 @@ main().catch((error) => {
   logFailure('Bot startup failed.', error);
   process.exit(1);
 });
-let shuttingDown=false;
-async function shutdown(){if(shuttingDown)return;shuttingDown=true;storageReady=false;clearInterval(gatewayMetricsTimer);scheduledPunishments.stop();rpg.stop();
-  try{await Promise.race([Promise.all([rpg.drain(),scheduledPunishments.drain()]),new Promise((_,reject)=>setTimeout(()=>reject(Error('关闭等待超时，未完成公示将由存档恢复。')),25000))]);if(rpgDatabase)await rpgDatabase.close();}catch(e){logFailure('Bot关闭等待未完成。',e);}finally{client.destroy();process.exit(0);}}
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  storageReady = false;
+  middleLifecycle.stop();
+  scheduledPunishments.stop();
+  rpg.stop();
+  clearInterval(gatewayMetricsTimer);
+  let deadline;
+  try {
+    await Promise.race([
+      Promise.all([rpg.drain(), scheduledPunishments.drain(), runGuildManagement.drain()]),
+      new Promise((_, reject) => { deadline = setTimeout(() => reject(Error('关闭等待超时，将在重启后核对待办。')), 25000); }),
+    ]);
+    if (rpgDatabase) await rpgDatabase.close();
+  } catch (error) {
+    logFailure('关闭前排空未完成。', error);
+  } finally {
+    clearTimeout(deadline);
+    client.destroy();
+    process.exit(0);
+  }
+}
 process.once('SIGTERM',shutdown);process.once('SIGINT',shutdown);

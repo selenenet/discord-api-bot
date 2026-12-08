@@ -135,3 +135,16 @@ test('idle RPG scans never copy the archive; 20/50 text requests do not invoke b
   assert.equal(renders,0);assert.ok(rpg.store.select(C.DEFAULT_GUILD_ID,s=>s.battles[b.id].current));
  }finally{rpg.stop();await rpg.drain();}
 });
+
+test('restricted maintenance preserves foreign jobs including expired entries and sends no requests', async () => {
+  const {processWarnings,renewLongTimeouts}=require('../src/economy');
+  const foreign={guildId:'foreign',dueAt:0,expiresAt:0};
+  const data={warningFollowups:[foreign],warningExpirations:[foreign]};
+  const jobs=[{...foreign,endAt:0},{...foreign,endAt:100,nextRefreshAt:0}];
+  const fail=()=>assert.fail('unexpected side effect');
+  const deps={isManagedGuild:id=>id==='managed',now:5,save:fail,onError:fail};
+  await processWarnings({...deps,state:()=>data,fetchUser:fail,fetchGuild:fail});
+  await renewLongTimeouts({...deps,jobs:()=>jobs,remove:fail,fetchMember:fail,renew:fail});
+  assert.deepEqual(data,{warningFollowups:[foreign],warningExpirations:[foreign]});
+  assert.equal(jobs.length,2);
+});

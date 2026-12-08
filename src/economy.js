@@ -33,9 +33,10 @@ function discordCacheOptions(Options, self) {
     sweepers: { messages: { interval: 300, lifetime: 600 } },
   };
 }
-async function renewLongTimeouts({ jobs, remove, fetchMember, renew, save, onError, now=Date.now(), refreshWindow, day }) {
+async function renewLongTimeouts({ isManagedGuild = () => true, jobs, remove, fetchMember, renew, save, onError, now=Date.now(), refreshWindow, day }) {
   let changed=false;
   for(const job of [...jobs()]) {
+    if (!isManagedGuild(job.guildId)) continue;
     if(job.endAt<=now){remove(job);changed=true;continue;}
     if(job.nextRefreshAt>now)continue;
     try {
@@ -48,9 +49,10 @@ async function renewLongTimeouts({ jobs, remove, fetchMember, renew, save, onErr
   }
   if(changed)await save();
 }
-async function processWarnings({ state, fetchUser, fetchGuild, save, onError, now=Date.now() }) {
+async function processWarnings({ isManagedGuild = () => true, state, fetchUser, fetchGuild, save, onError, now=Date.now() }) {
   let changed=false;
   for(const followup of [...state().warningFollowups]) {
+    if (!isManagedGuild(followup.guildId)) continue;
     if(followup.dueAt>now)continue;
     try {
       const user=await fetchUser(followup.userId);
@@ -60,6 +62,7 @@ async function processWarnings({ state, fetchUser, fetchGuild, save, onError, no
     state().warningFollowups=state().warningFollowups.filter(item=>item.id!==followup.id);changed=true;
   }
   for(const expiration of [...state().warningExpirations]) {
+    if (!isManagedGuild(expiration.guildId)) continue;
     if(expiration.expiresAt>now)continue;
     try {
       const guild=await fetchGuild(expiration.guildId);
