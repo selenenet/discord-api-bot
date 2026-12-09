@@ -1,4 +1,4 @@
-const { enabled: lifecycleEnabled, occupancy, DAY } = require('./middle-lifecycle');
+const { enabled: lifecycleEnabled, isExempt: isLifecycleExempt, occupancy, DAY } = require('./middle-lifecycle');
 const { randomBytes } = require('node:crypto');
 const {
   SlashCommandBuilder, PermissionFlagsBits, ChannelType, MessageFlags, EmbedBuilder,
@@ -484,7 +484,7 @@ function createMiddleApplications(deps) {
         createdAt: Date.now(), approvalChannelId: channel.id, approvalMessageId: null };
       for (const id of roleIds) {
         const group = settingsFor(interaction.guildId).middleManagementGroups?.[id];
-        if (lifecycleEnabled(group) && group.lifecycle.onlyWhenFull && !hasRole(member,id)
+        if (lifecycleEnabled(group) && !isLifecycleExempt(group, member.id) && group.lifecycle.onlyWhenFull && !hasRole(member,id)
             && occupancy(settingsFor(interaction.guildId), id, app.createdAt) < group.lifecycle.capacity) {
           app.reservations ||= {};
           app.reservations[id] = app.createdAt + 7 * DAY;

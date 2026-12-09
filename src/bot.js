@@ -31,7 +31,7 @@ const {
   ButtonStyle, ChannelSelectMenuBuilder, RoleSelectMenuBuilder, UserSelectMenuBuilder,
   ModalBuilder, LabelBuilder, StringSelectMenuBuilder, TextInputBuilder, TextInputStyle, EmbedBuilder, Partials, Options,
 } = require('discord.js');
-const { createLifecycle, retireMiddleTerm, enabled: lifecycleEnabled, enroll: enrollMiddleTerm, guildQueue } = require('./middle-lifecycle');
+const { createLifecycle, retireMiddleTerm, enabled: lifecycleEnabled, isExempt: isLifecycleExempt, enroll: enrollMiddleTerm, guildQueue } = require('./middle-lifecycle');
 const { createLifecyclePanel } = require('./middle-lifecycle-panel');
 const runGuildManagement = guildQueue();
 const observedMiddleRemovals = new WeakSet();
@@ -2066,9 +2066,9 @@ function managementPanelComponents(guildId, tier = 'senior') {
         noticeExemptions.button(guildId),
       ),
       new ActionRowBuilder().addComponents(new UserSelectMenuBuilder().setCustomId(`${prefix}-appoint:${guildId}`)
-        .setPlaceholder('为当前选择的身份组选人任命').setMinValues(1).setMaxValues(25)),
+        .setPlaceholder('➕ 选人任命').setMinValues(1).setMaxValues(25)),
       new ActionRowBuilder().addComponents(new UserSelectMenuBuilder().setCustomId(`${prefix}-resign:${guildId}`)
-        .setPlaceholder('为当前选择的身份组选人卸任').setMinValues(1).setMaxValues(25)),
+        .setPlaceholder('➖ 选人卸任').setMinValues(1).setMaxValues(25)),
     ];
   }
   return [
@@ -2077,9 +2077,9 @@ function managementPanelComponents(guildId, tier = 'senior') {
     new ActionRowBuilder().addComponents(new RoleSelectMenuBuilder().setCustomId(`${prefix}-role:${guildId}`)
       .setPlaceholder(`选择${label}身份组`)),
     new ActionRowBuilder().addComponents(new UserSelectMenuBuilder().setCustomId(`${prefix}-appoint:${guildId}`)
-      .setPlaceholder('多选成员并任命').setMinValues(1).setMaxValues(25)),
+      .setPlaceholder('➕ 选人任命').setMinValues(1).setMaxValues(25)),
     new ActionRowBuilder().addComponents(new UserSelectMenuBuilder().setCustomId(`${prefix}-resign:${guildId}`)
-      .setPlaceholder('多选成员并卸任').setMinValues(1).setMaxValues(25)),
+      .setPlaceholder('➖ 选人卸任').setMinValues(1).setMaxValues(25)),
     new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId(`${prefix}-refresh:${guildId}`).setLabel('刷新实时名单').setStyle(ButtonStyle.Secondary),
       new ButtonBuilder().setCustomId(`${prefix}-announcement:${guildId}`).setLabel('创建任免公示子区').setStyle(ButtonStyle.Primary),
@@ -2093,12 +2093,20 @@ function managementPanelEmbed(guildId, tier = 'senior') {
   const setting = settingsFor(guildId);
   if (tier === 'middle') {
     const groups = Object.values(setting.middleManagementGroups || {});
-    const groupLines = groups.map((group) => `${group.roleId ? `<@&${group.roleId}>` : '身份组未设置'} · 配套 ${managementTrack(setting, 'middle', group.roleId).companionRoleIds.map((id) => `<@&${id}>`).join('、') || '无'} · 实时名单 ${group.channelId ? `<#${group.channelId}>` : '未创建'} · 任免公示 ${group.announcementChannelId ? `<#${group.announcementChannelId}>` : '首次变更时自动创建'}`);
+    const groupLines = groups.map((group) => {
+      const p = group.lifecycle;
+      const cycleTag = lifecycleEnabled(group)
+        ? p.stage === 'enforce'
+          ? ` · 清退 ⏰${p.inquiryDays ? `${p.inquiryDays}/` : '满'}${p.forceDays}天`
+          : ` · 清退 💬每${p.inquiryDays}天`
+        : '';
+      return `${group.roleId ? `<@&${group.roleId}>` : '身份组未设置'} · 配套 ${managementTrack(setting, 'middle', group.roleId).companionRoleIds.map((id) => `<@&${id}>`).join('、') || '无'} · 实时名单 ${group.channelId ? `<#${group.channelId}>` : '未创建'} · 任免公示 ${group.announcementChannelId ? `<#${group.announcementChannelId}>` : '首次变更时自动创建'}${cycleTag}`;
+    });
     const list = groupLines.length
       ? `${groupLines.slice(0, 15).join('\n')}${groupLines.length > 15 ? `\n……另有 ${groupLines.length - 15} 个身份组` : ''}`
       : '尚未配置中层身份组。';
     return new EmbedBuilder().setColor(0x5865F2).setTitle('中层管理公示与任命面板')
-      .setDescription(`每个中层身份组分别管理实时名单子区、任免公示子区和最多 4 个配套身份组；卸任时会一起移除该组配套身份。\n\n已配置身份组：${groups.length}\n${list}\n\n先选择要配置的中层身份组，再点“配置配套身份组”选择最多 4 个角色。`);
+      .setDescription(`每个中层身份组分别管理实时名单子区、任免公示子区和最多 4 个配套身份组；卸任时会一起移除该组配套身份。\n\n已配置身份组：${groups.length}\n${list}\n\n先选择要配置的中层身份组，再点“配置配套身份组”选择最多 4 个角色；点“周期清退”可直接切换已登记岗位并配置询问、强退与豁免名单。`);
   }
   const track = managementTrack(setting, tier);
   return new EmbedBuilder().setColor(0x5865F2).setTitle(`${track.label}任命面板`)
@@ -2340,8 +2348,12 @@ async function syncManagementRoleLocked(guild, tier, memberList, roleId) {
   for (const userId of presentIds) {
     if (activeTerms.some((term) => term.userId === userId)) continue;
     const member = members.get(userId);
-    terms.push({ userId, startedAt: now, appointedBy: null,
-      appointmentReason: `机器人开始同步时已持有${track.label}身份组；任期从该时刻起计算` });
+    const newTerm = { userId, startedAt: now, appointedBy: null,
+      appointmentReason: `机器人开始同步时已持有${track.label}身份组；任期从该时刻起计算` };
+    if (tier === 'middle' && lifecycleEnabled(track.group) && !isLifecycleExempt(track.group, userId)) {
+      enrollMiddleTerm(newTerm, now, '同步自动纳入', track.group);
+    }
+    terms.push(newTerm);
     newlyDetected.push({ member });
     changed = true;
   }
@@ -2402,8 +2414,12 @@ async function reconcileManagementMember(member, hasRole, tier = 'senior', roleI
   const now = Date.now();
   if (hasRole && !activeTerm) {
     const record = { member, tenure: '' };
-    terms.push({ userId: member.id, startedAt: now, appointedBy: null,
-      appointmentReason: `检测到${track.label}身份组已添加；从此时开始计时` });
+    const newTerm = { userId: member.id, startedAt: now, appointedBy: null,
+      appointmentReason: `检测到${track.label}身份组已添加；从此时开始计时` };
+    if (tier === 'middle' && lifecycleEnabled(track.group) && !isLifecycleExempt(track.group, member.id)) {
+      enrollMiddleTerm(newTerm, now, '身份组变更自动纳入', track.group);
+    }
+    terms.push(newTerm);
     await saveGuildData();
     await announceManagementChange(guild, { action: '任命', records: [record], moderator: client.user, startedAt: now, tier, roleId: track.roleId,
       showReason: false, unknownOperator: true });
@@ -2524,7 +2540,8 @@ async function executeManagementAction(guild, { action, memberIds, moderator, re
       if (terms.some((term) => term.userId === member.id && !term.endedAt)) continue;
       const newlyAwarded = !member.roles.cache.has(role.id);
       const addRoles = [role, ...companionRoles].filter((targetRole) => !member.roles.cache.has(targetRole.id));
-      const managed = tier === 'middle' && newlyAwarded && lifecycleEnabled(track.group);
+      const eligibleForLifecycle = tier === 'middle' && lifecycleEnabled(track.group) && !isLifecycleExempt(track.group, member.id);
+      const managed = eligibleForLifecycle && newlyAwarded;
       if (managed) {
         track.group.appointmentIntents ||= {};
         track.group.appointmentIntents[member.id] = {at:startedAt, by:moderator.id};
@@ -2533,10 +2550,10 @@ async function executeManagementAction(guild, { action, memberIds, moderator, re
       for (const addRole of addRoles) await member.roles.add(addRole.id, `管理组任命：${reason || '未填写理由'}`);
       const newTerm = { userId: member.id, startedAt, appointedBy: moderator.id, appointmentReason: reason || '' };
       terms.push(newTerm);
-      if (managed) {
-        delete track.group.appointmentIntents[member.id];
-        enrollMiddleTerm(newTerm,startedAt,'面板任命');
-        await saveGuildData();
+      if (eligibleForLifecycle) {
+        if (managed) delete track.group.appointmentIntents[member.id];
+        enrollMiddleTerm(newTerm,startedAt,'面板任命',track.group);
+        if (managed) await saveGuildData();
       }
       records.push({ member });
     }
@@ -3517,7 +3534,7 @@ const middleApplications = createMiddleApplications({
     scheduleManagementRoster(member.guild,'middle',roleId);
     app.lifecycleAppointments ||= {};
     app.lifecycleAppointments[roleId] = term.startedAt;
-    enrollMiddleTerm(term,term.startedAt,'审批 '+app.id);
+    enrollMiddleTerm(term,term.startedAt,'审批 '+app.id,group);
     middleLifecycle.wake();
   },
   client, settingsFor, save: saveGuildData, logFailure,
@@ -4675,9 +4692,7 @@ client.on('interactionCreate', async (interaction) => {
         }
         const session = pendingManagementPanelSelections.get(sessionKey) || { updatedAt: Date.now() };
         if (tier === 'middle' && rawAction === 'midmgmt-cycle' && interaction.isButton()) {
-          const group = settingsFor(guildId).middleManagementGroups?.[session.roleId];
-          if (!group?.channelId) await interaction.reply({content:'请先选择已配置实时名单的中层岗位。',flags:MessageFlags.Ephemeral});
-          else await middleLifecyclePanel.modal(interaction, group);
+          await middleLifecyclePanel.open(interaction, session.roleId);
           return;
         }
         if (tier === 'middle' && rawAction === 'midmgmt-role' && interaction.isRoleSelectMenu()) {

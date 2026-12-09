@@ -7,6 +7,8 @@ const DAY = 86400000;
 const token = () => randomBytes(8).toString('hex');
 const active = (group) => (group?.terms || []).filter((t) => !t.endedAt && !t.isBot);
 const enabled = (group) => ['inquiry', 'enforce'].includes(group?.lifecycle?.stage);
+const exemptIds = (group) => (Array.isArray(group?.lifecycle?.exemptUserIds) ? group.lifecycle.exemptUserIds : []);
+const isExempt = (group, userId) => Boolean(userId && exemptIds(group).includes(userId));
 const btn = (id, label, danger = false) =>
   new ButtonBuilder()
     .setCustomId(id)
@@ -14,19 +16,25 @@ const btn = (id, label, danger = false) =>
     .setStyle(danger ? ButtonStyle.Danger : ButtonStyle.Primary);
 const row = (...buttons) => new ActionRowBuilder().addComponents(...buttons);
 
-function enroll(term, startedAt, source) {
-  if (term.endedAt || term.isBot || term.lifecycle) return;
+function enroll(term, startedAt, source, group = null) {
+  if (term.endedAt || term.isBot || term.lifecycle || isExempt(group, term.userId)) return;
   term.termId ||= token();
   term.lifecycle = { startedAt, source };
 }
 function occupancy(settings, roleId, now) {
+  const group = settings.middleManagementGroups?.[roleId];
   const users = new Set(
-    active(settings.middleManagementGroups?.[roleId])
-      .filter((t) => t.lifecycle)
+    active(group)
+      .filter((t) => t.lifecycle && !isExempt(group, t.userId))
       .map((t) => t.userId)
   );
   for (const app of settings.middleApplications || []) {
-    if (['pending', 'executing'].includes(app.status) && app.reservations?.[roleId] > now) users.add(app.userId);
+    if (
+      ['pending', 'executing'].includes(app.status) &&
+      app.reservations?.[roleId] > now &&
+      !isExempt(group, app.userId)
+    )
+      users.add(app.userId);
   }
   return users.size;
 }
@@ -34,7 +42,7 @@ function deadlines(group, term) {
   const p = group.lifecycle,
     t = term.lifecycle;
   const ask = p.inquiryDays > 0 ? (t.lastInquiry || t.startedAt) + p.inquiryDays * DAY : Infinity;
-  const end = p.forceDays > 0 ? Math.max(t.startedAt + p.forceDays * DAY, p.notBefore || 0) : Infinity;
+  const end = p.forceDays > 0 ? Math.max(t.startedAt + p.forceDays * DAY, p.notBefore || 0, t.notBefore || 0) : Infinity;
   return { ask, end };
 }
 // All Discord writes for membership and all lifecycle decisions in a guild share one ordered queue.
@@ -80,7 +88,8 @@ async function retireMiddleTerm(
     if (!role || role.managed || id === guild.id || role.position >= bot.roles.highest.position)
       throw Error('岗位或配套身份组不可管理。');
   }
-  if (term.endedAt || term.lifecycle?.attention || wasRemoved(term) || !enabled(group)) throw Error('任期或策略已发生变化。');
+  if (term.endedAt || term.lifecycle?.attention || wasRemoved(term) || !enabled(group) || isExempt(group, term.userId))
+    throw Error('任期或策略已发生变化。');
   for (const id of ids) await member.roles.remove(id, reason);
   term.endedAt = Date.now();
   term.resignedBy = reason === '成员确认退出' ? member.id : bot.id;
@@ -235,7 +244,7 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
         for (const group of Object.values(settings.middleManagementGroups || {})) {
           if (!enabled(group)) continue;
           const ordered = active(group)
-            .filter((term) => term.lifecycle)
+            .filter((term) => term.lifecycle && !isExempt(group, term.userId))
             .sort((a, b) => a.lifecycle.startedAt - b.lifecycle.startedAt);
           for (const term of ordered) {
             if (!running) return;
@@ -244,6 +253,7 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
                 !running ||
                 !enabled(group) ||
                 term.endedAt ||
+                isExempt(group, term.userId) ||
                 settings.middleManagementGroups[group.roleId] !== group
               )
                 return;
@@ -255,7 +265,7 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
                 await report(
                   guild,
                   group,
-                  '<@' + term.userId + '> 留任私信投递结果待核对；可重新预览并保存策略，开始新一轮询问。'
+                  '<@' + term.userId + '> 留任私信投递结果待核对；可在周期清退面板更新设置，开始新一轮询问。'
                 );
               }
               next = Math.min(next, await processTerm(guild, group, term));
@@ -283,6 +293,7 @@ function createLifecycle({ client, managedGuilds = () => client.guilds.cache.val
         if (
           !running ||
           !enabled(group) ||
+          isExempt(group, term?.userId) ||
           !t?.round ||
           t.attention ||
           t.pendingRemoval ||
@@ -338,6 +349,8 @@ module.exports = {
   DAY,
   active,
   enabled,
+  exemptIds,
+  isExempt,
   enroll,
   occupancy,
   deadlines,
